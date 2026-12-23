@@ -5,11 +5,15 @@ gray, and they are left out of the Chats tab total and the app icon badge. The f
 above the chats says until when it is quiet. People on the Always Allow list stay blue, stay counted and still get
 through, and one tap on that line brings the folder back for an hour before the schedule takes over again.
 
-Demo video: [`demo.mp4`](demo.mp4) (27 s, loops).
+Demo video: [`folder-focus-telegram-ios-demo.mp4`](folder-focus-telegram-ios-demo.mp4) (27 s, loops).
 
 
 
-https://github.com/user-attachments/assets/b37a92ba-396c-4a5a-9f16-9c56895def2f
+
+
+https://github.com/user-attachments/assets/4393b273-25fd-47ce-b0fb-be21a806bc4b
+
+
 
 
 
