@@ -7,7 +7,11 @@ through, and one tap on that line brings the folder back for an hour before the 
 
 Demo video: [`demo.mp4`](demo.mp4) (27 s, loops).
 
-https://github.com/user-attachments/assets/4035d402-b21c-4af5-99a8-5670d0ea7450
+
+
+https://github.com/user-attachments/assets/b37a92ba-396c-4a5a-9f16-9c56895def2f
+
+
 
 | | | | |
 |---|---|---|---|
