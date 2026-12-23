@@ -7,6 +7,8 @@ through, and one tap on that line brings the folder back for an hour before the 
 
 Demo video: [`demo.mp4`](demo.mp4) (27 s, loops).
 
+https://github.com/user-attachments/assets/4035d402-b21c-4af5-99a8-5670d0ea7450
+
 | | | | |
 |---|---|---|---|
 | ![12 unread](screenshots/1-unread-12.png) | ![Folder menu](screenshots/2-folder-menu.png) | ![Working hours](screenshots/3-working-hours.png) | ![Quiet folder: gray badges, no total](screenshots/4-quiet-folder.png) |
