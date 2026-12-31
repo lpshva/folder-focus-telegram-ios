@@ -1,5 +1,5 @@
 diff --git a/Telegram/NotificationService/BUILD b/Telegram/NotificationService/BUILD
-index d0c558ad..ec4417f5 100644
+index d0c558a..32ff0dc 100644
 --- a/Telegram/NotificationService/BUILD
 +++ b/Telegram/NotificationService/BUILD
 @@ -18,6 +18,7 @@ swift_library(
@@ -10,20 +10,21 @@ index d0c558ad..ec4417f5 100644
          "//submodules/OpenSSLEncryptionProvider:OpenSSLEncryptionProvider",
          "//submodules/WebPBinding:WebPBinding",
          "//submodules/LottieBinding:LottieBinding",
-@@ -43,6 +44,7 @@ swift_library(
+@@ -43,6 +44,8 @@ swift_library(
          ":NotificationServiceExtensionLib",
          "//submodules/Postbox:Postbox",
          "//submodules/TelegramCore:TelegramCore",
 +        "//submodules/FolderFocus:FolderFocus",
++        "//submodules/TelegramUIPreferences:TelegramUIPreferences",
          "//submodules/AccountContext:AccountContext",
          "//submodules/AvatarNode:AvatarNode",
          "//submodules/AvatarPlaceholderColors",
 diff --git a/Telegram/NotificationService/Sources/NotificationFolderFocus.swift b/Telegram/NotificationService/Sources/NotificationFolderFocus.swift
 new file mode 100644
-index 00000000..41215f7d
+index 0000000..806d8f9
 --- /dev/null
 +++ b/Telegram/NotificationService/Sources/NotificationFolderFocus.swift
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,54 @@
 +import Foundation
 +import Postbox
 +import TelegramCore
@@ -37,7 +38,6 @@ index 00000000..41215f7d
 +/// Everything that is the same for all chats of one evaluation; read once per transaction.
 +struct FolderFocusPushEnvironment {
 +    var rule: FolderFocusQuietRule
-+    var globalSettings: PostboxGlobalNotificationSettings
 +}
 +
 +/// nil unless some folder is in its quiet hours right now: then no push needs a per-chat look, which is the case for
@@ -52,7 +52,7 @@ index 00000000..41215f7d
 +    guard let rule = FolderFocusQuietRule(settings: settings, filters: _internal_currentChatListFilters(transaction: transaction), accountPeerId: accountPeerId, now: now) else {
 +        return nil
 +    }
-+    return FolderFocusPushEnvironment(rule: rule, globalSettings: transaction.getGlobalNotificationSettings())
++    return FolderFocusPushEnvironment(rule: rule)
 +}
 +
 +/// The total unread state for the app icon badge: without the chats that are quiet now, as the app itself counts it.
@@ -66,7 +66,9 @@ index 00000000..41215f7d
 +}
 +
 +/// Whether the chat's notification must be delivered quietly. A secret chat is judged through its cloud user for
-+/// contact status, mute state and the "Always Allow" list, as the chat list does.
++/// contact status and the "Always Allow" list, as the chat list does. The chat's own mute state plays no part: a push
++/// that arrives although the chat is muted (a mention, an unmuted topic) would ring, and in the app the same message is
++/// quiet too.
 +func folderFocusIsQuiet(transaction: Transaction, environment: FolderFocusPushEnvironment?, peerId: PeerId) -> Bool {
 +    guard let environment, let peer = transaction.getPeer(peerId) else {
 +        return false
@@ -74,16 +76,11 @@ index 00000000..41215f7d
 +    let contactPeerId = peer.notificationSettingsPeerId ?? peerId
 +    let isContact = transaction.isPeerContact(peerId: contactPeerId)
 +    let isArchived = transaction.getPeerChatListInclusion(peerId).groupId == Namespaces.PeerGroup.archive
-+    let manualMuted = resolvedIsRemovedFromTotalUnreadCount(
-+        globalSettings: environment.globalSettings,
-+        peer: peer,
-+        peerSettings: transaction.getPeerNotificationSettings(id: peer.notificationSettingsPeerId ?? peerId)
-+    )
-+    let context = FolderFocusPeerContext(peer: EnginePeer(peer), isContact: isContact, isArchived: isArchived, manualMuted: manualMuted)
++    let context = FolderFocusPeerContext(peer: EnginePeer(peer), isContact: isContact, isArchived: isArchived, manualMuted: false)
 +    return environment.rule.isQuiet(context: context)
 +}
 diff --git a/Telegram/NotificationService/Sources/NotificationService.swift b/Telegram/NotificationService/Sources/NotificationService.swift
-index ed33f19b..5d1dd85e 100644
+index ed33f19..5d1dd85 100644
 --- a/Telegram/NotificationService/Sources/NotificationService.swift
 +++ b/Telegram/NotificationService/Sources/NotificationService.swift
 @@ -488,7 +488,7 @@ private func peerAvatar(mediaBox: MediaBox, accountPeerId: PeerId, peer: Peer, a
@@ -298,17 +295,22 @@ index ed33f19b..5d1dd85e 100644
                                              var content = NotificationContent(isLockedMessage: nil)
 diff --git a/Telegram/NotificationService/Tests/NotificationFolderFocusTests.swift b/Telegram/NotificationService/Tests/NotificationFolderFocusTests.swift
 new file mode 100644
-index 00000000..c9037e50
+index 0000000..1e31933
 --- /dev/null
 +++ b/Telegram/NotificationService/Tests/NotificationFolderFocusTests.swift
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,106 @@
 +import Foundation
++import FolderFocus
++import Postbox
++import TelegramCore
++import TelegramUIPreferences
 +import UserNotifications
 +import XCTest
 +@testable import NotificationServiceExtensionLib
 +
 +/// Folder Focus in the extension: a quiet chat's notification is generated without a sound, passively, and marked
-+/// like a muted chat's. Which chats are quiet is `FolderFocusAdapter`'s rule, shared with the app.
++/// like a muted chat's. Which chats are quiet is `FolderFocusQuietRule`'s business, shared with the app; what the app
++/// announces of the messages that arrive while it is open is tested here as well.
 +final class NotificationFolderFocusTests: XCTestCase {
 +    func testQuietContentHasNoSoundAndIsPassive() {
 +        var content = NotificationContent(isLockedMessage: nil)
@@ -334,12 +336,80 @@ index 00000000..c9037e50
 +            XCTAssertNotEqual(generated.interruptionLevel, .passive)
 +        }
 +    }
++
++    // MARK: Messages that arrive together while the app is open. The app announces the last one it is left with.
++
++    func testQuietMessageThatCameLastDoesNotSilenceTheOnesBeforeIt() throws {
++        let rule = try self.quietRule(folder: self.folder(peers: [self.group.id, self.colleague.id]), alwaysAllow: [])
++        XCTAssertEqual(self.announced(rule, [self.mom, self.group]), self.mom.id)
++        XCTAssertEqual(self.announced(rule, [self.group, self.mom]), self.mom.id)
++        XCTAssertEqual(self.announced(rule, [self.colleague, self.mom, self.group, self.colleague]), self.mom.id)
++    }
++
++    func testAlwaysAllowedPersonIsAnnouncedBeforeAQuietMessage() throws {
++        let rule = try self.quietRule(folder: self.folder(peers: [self.group.id, self.colleague.id]), alwaysAllow: [self.colleague.id])
++        XCTAssertEqual(self.announced(rule, [self.colleague, self.group]), self.colleague.id)
++    }
++
++    func testOnlyQuietMessagesAnnounceNothing() throws {
++        let rule = try self.quietRule(folder: self.folder(peers: [self.group.id, self.colleague.id]), alwaysAllow: [])
++        XCTAssertNil(self.announced(rule, [self.group]))
++        XCTAssertNil(self.announced(rule, [self.colleague, self.group]))
++    }
++
++    func testArchivedChatIsAnnouncedIfTheFolderExcludesTheArchive() throws {
++        let groups = self.folder(categories: .groups, excludeArchived: true)
++        let rule = try self.quietRule(folder: groups, alwaysAllow: [])
++        XCTAssertNil(self.announced(rule, [self.group]))
++        XCTAssertEqual(self.announced(rule, [self.group], archived: [self.group.id]), self.group.id)
++
++        let groupsAndArchive = try self.quietRule(folder: self.folder(categories: .groups, excludeArchived: false), alwaysAllow: [])
++        XCTAssertNil(self.announced(groupsAndArchive, [self.group], archived: [self.group.id]))
++    }
++
++    func testContactStatusDecidesForAFolderOfContacts() throws {
++        let rule = try self.quietRule(folder: self.folder(categories: .contacts), alwaysAllow: [])
++        XCTAssertNil(self.announced(rule, [self.mom], contacts: [self.mom.id]))
++        XCTAssertEqual(self.announced(rule, [self.mom]), self.mom.id)
++    }
++
++    private let accountPeerId = EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(1))
++    private lazy var mom = self.user(id: 2, name: "Mom")
++    private lazy var colleague = self.user(id: 3, name: "Max")
++    private lazy var group = EnginePeer(TelegramGroup(id: EnginePeer.Id(namespace: Namespaces.Peer.CloudGroup, id: EnginePeer.Id.Id._internalFromInt64Value(4)), title: "Design Team", photo: [], participantCount: 8, role: .member, membership: .Member, flags: [], defaultBannedRights: nil, migrationReference: nil, creationDate: 0, version: 0))
++
++    private func user(id: Int64, name: String) -> EnginePeer {
++        return EnginePeer(TelegramUser(id: EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(id)), accessHash: nil, firstName: name, lastName: nil, username: nil, phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil))
++    }
++
++    private func folder(peers: [EnginePeer.Id] = [], categories: ChatListFilterPeerCategories = [], excludeArchived: Bool = false) -> ChatListFilter {
++        var includePeers = ChatListFilterIncludePeers()
++        includePeers.setPeers(peers)
++        return .filter(id: 2, title: ChatFolderTitle(text: "Work", entities: [], enableAnimations: false), emoticon: nil, data: ChatListFilterData(isShared: false, hasSharedLinks: false, categories: categories, excludeMuted: false, excludeRead: false, excludeArchived: excludeArchived, includePeers: includePeers, excludePeers: [], color: nil))
++    }
++
++    /// The rule on a Saturday, for a folder that works from Monday to Friday.
++    private func quietRule(folder: ChatListFilter, alwaysAllow: [EnginePeer.Id]) throws -> FolderFocusQuietRule {
++        let settings = FolderFocusSettings(items: [FolderFocusConfig(folderId: 2, timeZoneIdentifier: "Europe/London", days: [1, 2, 3, 4, 5], startMinute: 9 * 60, endMinute: 18 * 60)], alwaysAllowPeerIds: alwaysAllow.map { $0.toInt64() })
++        let saturday = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-19T12:00:00Z"))
++        return try XCTUnwrap(FolderFocusQuietRule(settings: settings, filters: [folder], accountPeerId: self.accountPeerId, now: saturday))
++    }
++
++    private func announced(_ rule: FolderFocusQuietRule, _ batch: [EnginePeer], archived: Set<EnginePeer.Id> = [], contacts: Set<EnginePeer.Id> = []) -> EnginePeer.Id? {
++        var groups: [EnginePeer.Id: EngineChatList.Group?] = [:]
++        var isContact: [EnginePeer.Id: Bool] = [:]
++        for peer in batch {
++            groups[peer.id] = .some(archived.contains(peer.id) ? .archive : .root)
++            isContact[peer.id] = contacts.contains(peer.id)
++        }
++        return rule.audible(batch, peer: { $0 }, groups: groups, contacts: isContact).last?.id
++    }
 +}
 diff --git a/Telegram/Telegram-iOS/en.lproj/Localizable.strings b/Telegram/Telegram-iOS/en.lproj/Localizable.strings
-index ca179ac6..5ebba1fc 100644
+index ca179ac..13e0c3d 100644
 --- a/Telegram/Telegram-iOS/en.lproj/Localizable.strings
 +++ b/Telegram/Telegram-iOS/en.lproj/Localizable.strings
-@@ -17776,3 +17776,33 @@ Error: %8$@";
+@@ -17776,3 +17776,34 @@ Error: %8$@";
  "Wallet.Staking.ErrorNothingStaked" = "You have no staked Grams.";
  "Wallet.Staking.ErrorUnreachable" = "Couldn't reach the staking pool. Please try again.";
  "Wallet.Staking.ErrorInsufficientFunds" = "You need at least %@ in your wallet for this operation. Most of the fee comes back.";
@@ -347,6 +417,7 @@ index ca179ac6..5ebba1fc 100644
 +"FolderFocus.Title" = "Folder Focus";
 +"FolderFocus.On" = "On";
 +"FolderFocus.Off" = "Off";
++"FolderFocus.ChooseDays" = "Choose days";
 +"FolderFocus.Subtitle" = "Silence this folder outside working hours.";
 +"FolderFocus.SubtitleOff" = "Choose when %@ can send alerts. Your other folders stay as they are.";
 +"FolderFocus.StatusQuiet" = "Quiet now. Alerts resume %@.";
@@ -373,8 +444,51 @@ index ca179ac6..5ebba1fc 100644
 +"FolderFocus.Panel.OnUntil" = "Notifications on until %@";
 +"FolderFocus.Panel.TapToResume" = "Tap to resume quiet hours";
 +"FolderFocus.TabQuiet" = "Quiet hours";
+diff --git a/submodules/ChatListSearchRecentPeersNode/Sources/ChatListSearchRecentPeersNode.swift b/submodules/ChatListSearchRecentPeersNode/Sources/ChatListSearchRecentPeersNode.swift
+index 0f30b2d..aa948df 100644
+--- a/submodules/ChatListSearchRecentPeersNode/Sources/ChatListSearchRecentPeersNode.swift
++++ b/submodules/ChatListSearchRecentPeersNode/Sources/ChatListSearchRecentPeersNode.swift
+@@ -209,7 +209,8 @@ public final class ChatListSearchRecentPeersNode: ASDisplayNode {
+         strings: PresentationStrings,
+         peerSelected: @escaping (EnginePeer) -> Void, peerContextAction: @escaping (EnginePeer, ASDisplayNode, ContextGesture?, CGPoint?) -> Void, isPeerSelected: @escaping (EnginePeer.Id) -> Bool, share: Bool = false,
+         peerFilter: ((EnginePeer) -> Bool)? = nil,
+-        displayUnreadBadges: Bool = true)
++        displayUnreadBadges: Bool = true,
++        quietPeerIds: (([EnginePeer.Id]) -> Signal<Set<EnginePeer.Id>, NoError>)? = nil)
+     {
+         self.theme = theme
+         self.strings = strings
+@@ -306,9 +307,27 @@ public final class ChatListSearchRecentPeersNode: ASDisplayNode {
+             }
+         }
+         
++        // The badge of a chat whose folder is in its quiet hours is grey, like a muted chat's.
++        let recentWithQuiet = recent
++        |> mapToSignal { peers, unread, presences -> Signal<([EnginePeer], [EnginePeer.Id: (Int32, Bool)], [EnginePeer.Id: EnginePeer.Presence]), NoError> in
++            guard displayUnreadBadges, !unread.isEmpty, let quietPeerIds else {
++                return .single((peers, unread, presences))
++            }
++            return quietPeerIds(Array(unread.keys))
++            |> map { quietPeerIds in
++                var unread = unread
++                for peerId in quietPeerIds {
++                    if let badge = unread[peerId] {
++                        unread[peerId] = (badge.0, true)
++                    }
++                }
++                return (peers, unread, presences)
++            }
++        }
++
+         let previous: Atomic<[ChatListSearchRecentPeersEntry]> = Atomic(value: [])
+         let firstTime:Atomic<Bool> = Atomic(value: true)
+-        peersDisposable.add((combineLatest(queue: .mainQueue(), recent, self.itemCustomWidthValuePromise.get(), self.themeAndStringsPromise.get()) |> deliverOnMainQueue).startStrict(next: { [weak self] peers, itemCustomWidth, themeAndStrings in
++        peersDisposable.add((combineLatest(queue: .mainQueue(), recentWithQuiet, self.itemCustomWidthValuePromise.get(), self.themeAndStringsPromise.get()) |> deliverOnMainQueue).startStrict(next: { [weak self] peers, itemCustomWidth, themeAndStrings in
+             if let strongSelf = self {
+                 var entries: [ChatListSearchRecentPeersEntry] = []
+                 for peer in peers.0 {
 diff --git a/submodules/ChatListUI/BUILD b/submodules/ChatListUI/BUILD
-index 1bf9c6b0..88d1b48d 100644
+index 1bf9c6b..88d1b48 100644
 --- a/submodules/ChatListUI/BUILD
 +++ b/submodules/ChatListUI/BUILD
 @@ -19,6 +19,7 @@ swift_library(
@@ -394,34 +508,32 @@ index 1bf9c6b0..88d1b48d 100644
          "//submodules/AnimationUI:AnimationUI",
          "//submodules/PeerInfoUI",
 diff --git a/submodules/ChatListUI/Sources/ChatListController.swift b/submodules/ChatListUI/Sources/ChatListController.swift
-index 044aa755..845908a5 100644
+index 044aa75..7342fb8 100644
 --- a/submodules/ChatListUI/Sources/ChatListController.swift
 +++ b/submodules/ChatListUI/Sources/ChatListController.swift
-@@ -1048,6 +1048,22 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+@@ -1048,6 +1048,20 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                                              })))
                                          }
                                          
-+                                        // Folder Focus next to Mute All: "now" and "on a schedule" side by side. Not for a folder locked
-+                                        // without Premium.
-+                                        if !isDisabled {
-+                                            let folderTitle = title.text
-+                                            items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.FolderFocus_Title, icon: { theme in
-+                                                return generateTintedImage(image: UIImage(systemName: "moon", withConfiguration: UIImage.SymbolConfiguration(pointSize: 19.0, weight: .regular)), color: theme.contextMenu.primaryColor)
-+                                            }, action: { [weak self] c, _ in
-+                                                c?.dismiss(completion: { [weak self] in
-+                                                    guard let self else {
-+                                                        return
-+                                                    }
-+                                                    self.push(chatListFolderFocusScreen(context: self.context, folderId: filterId, folderTitle: folderTitle))
-+                                                })
-+                                            })))
-+                                        }
-+                                        
++                                        // Folder Focus next to Mute All: "now" and "on a schedule" side by side. As with Mute All, a folder locked
++                                        // without Premium has it too: its schedule goes on, so there has to be a way to turn it off.
++                                        let folderTitle = title.text
++                                        items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.FolderFocus_Title, icon: { theme in
++                                            return generateTintedImage(image: UIImage(systemName: "moon", withConfiguration: UIImage.SymbolConfiguration(pointSize: 19.0, weight: .regular)), color: theme.contextMenu.primaryColor)
++                                        }, action: { [weak self] c, _ in
++                                            c?.dismiss(completion: { [weak self] in
++                                                guard let self else {
++                                                    return
++                                                }
++                                                self.push(chatListFolderFocusScreen(context: self.context, folderId: filterId, folderTitle: folderTitle))
++                                            })
++                                        })))
++
                                          if !isDisabled && unread.value > 0 && !data.excludeRead && !self.chatListDisplayNode.mainContainerNode.isUnreadOnly {
                                              items.append(self.showUnreadContextMenuItem(id: filterEntry.id))
                                          }
 diff --git a/submodules/ChatListUI/Sources/ChatListControllerNode.swift b/submodules/ChatListUI/Sources/ChatListControllerNode.swift
-index 12600a57..dc459f90 100644
+index 12600a5..38d82f3 100644
 --- a/submodules/ChatListUI/Sources/ChatListControllerNode.swift
 +++ b/submodules/ChatListUI/Sources/ChatListControllerNode.swift
 @@ -1337,6 +1337,16 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
@@ -433,11 +545,11 @@ index 12600a57..dc459f90 100644
 +    /// While a folder is quiet: how many unread chats of each folder are neither muted nor quiet.
 +    private var folderFocusAudibleChatCounts: [Int32: Int]?
 +    private var folderFocusStateDisposable: Disposable?
-+    
++
 +    deinit {
 +        self.folderFocusStateDisposable?.dispose()
 +    }
-+    
++
      var contentScrollingEnded: ((ListView) -> Bool)?
      
      var requestDeactivateSearch: (() -> Void)?
@@ -461,7 +573,7 @@ index 12600a57..dc459f90 100644
 +                self.controller?.requestLayout(transition: .animated(duration: 0.3, curve: .spring))
 +            })
 +        }
-+        
++
          self.setViewBlock({
              return UITracingLayerView()
          })
@@ -472,7 +584,7 @@ index 12600a57..dc459f90 100644
 +                let folderFocusState = self.folderFocusState
 +                let quietFolderIds: Set<Int32> = folderFocusState?.quietFolderIds ?? Set()
 +                let audibleChatCounts = self.folderFocusAudibleChatCounts
-+                
++
 +                if case let .filter(selectedFolderId) = self.mainContainerNode.currentItemFilter, let folderFocusState, let config = folderFocusState.settings.config(forFolderId: selectedFolderId), let content = folderFocusPanelContent(config: config, now: folderFocusState.now, presentationData: self.presentationData) {
 +                    panels.insert(HeaderPanelContainerComponent.Panel(
 +                        key: "folderFocus",
@@ -518,7 +630,7 @@ index 12600a57..dc459f90 100644
                                  accessibilityValue = self.presentationData.strings.VoiceOver_Chat_UnreadMessages(Int32(clamping: unread.value))
                              }
 diff --git a/submodules/ChatListUI/Sources/ChatListFilterPresetController.swift b/submodules/ChatListUI/Sources/ChatListFilterPresetController.swift
-index 423b65a9..f310fd7c 100644
+index 423b65a..bb37b2c 100644
 --- a/submodules/ChatListUI/Sources/ChatListFilterPresetController.swift
 +++ b/submodules/ChatListUI/Sources/ChatListFilterPresetController.swift
 @@ -25,6 +25,7 @@ import ChatEntityKeyboardInputNode
@@ -625,21 +737,27 @@ index 423b65a9..f310fd7c 100644
      var entries: [ChatListFilterPresetEntry] = []
      
      if isNewFilter {
-@@ -673,6 +696,13 @@ private func chatListFilterPresetControllerEntries(context: AccountContext, pres
+@@ -673,6 +696,19 @@ private func chatListFilterPresetControllerEntries(context: AccountContext, pres
          entries.append(.excludePeerInfo(presentationData.strings.ChatListFolder_ExcludeSectionInfo))
      }
      
 +    // Folder Focus, right below the chats the folder holds: it is about the same chats.
 +    if currentPreset != nil {
-+        let isFocusEnabled = folderFocusConfig?.enabled ?? false
-+        entries.append(.folderFocusLink(title: presentationData.strings.FolderFocus_Title, label: isFocusEnabled ? presentationData.strings.FolderFocus_On : presentationData.strings.FolderFocus_Off))
-+        entries.append(.folderFocusInfo(presentationData.strings.FolderFocus_Subtitle))
++        let strings = presentationData.strings
++        let label: String
++        if let folderFocusConfig, folderFocusConfig.enabled {
++            label = folderFocusConfig.days.isEmpty ? strings.FolderFocus_ChooseDays : strings.FolderFocus_On
++        } else {
++            label = strings.FolderFocus_Off
++        }
++        entries.append(.folderFocusLink(title: strings.FolderFocus_Title, label: label))
++        entries.append(.folderFocusInfo(strings.FolderFocus_Subtitle))
 +    }
-+    
++
      let tagColor: PeerNameColor?
      if state.colorUpdated {
          tagColor = state.color
-@@ -2001,6 +2031,12 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
+@@ -2001,6 +2037,12 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
                  controller?.replace(with: c)
              }
              pushControllerImpl?(controller)
@@ -652,7 +770,7 @@ index 423b65a9..f310fd7c 100644
          }
      )
          
-@@ -2077,10 +2113,11 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
+@@ -2077,10 +2119,11 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
              TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: true)
          ),
          sharedLinks.get(),
@@ -666,7 +784,7 @@ index 423b65a9..f310fd7c 100644
          var presentationData = presentationData
  
          let updatedTheme = presentationData.theme.withModalBlocksBackground()
-@@ -2124,7 +2161,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
+@@ -2124,7 +2167,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
          }
          
          let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(currentPreset != nil ? presentationData.strings.ChatListFolder_TitleEdit : presentationData.strings.ChatListFolder_TitleCreate), leftNavigationButton: leftNavigationButton, rightNavigationButton: rightNavigationButton, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back), animateChanges: false)
@@ -677,10 +795,10 @@ index 423b65a9..f310fd7c 100644
          return (controllerState, (listState, arguments))
 diff --git a/submodules/ChatListUI/Sources/ChatListFolderFocusScreen.swift b/submodules/ChatListUI/Sources/ChatListFolderFocusScreen.swift
 new file mode 100644
-index 00000000..6a8e65a4
+index 0000000..0d93c74
 --- /dev/null
 +++ b/submodules/ChatListUI/Sources/ChatListFolderFocusScreen.swift
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,600 @@
 +import Foundation
 +import UIKit
 +import Display
@@ -917,13 +1035,13 @@ index 00000000..6a8e65a4
 +            return (strings.FolderFocus_StatusLater, .turnOnForHour)
 +        }
 +    case .override:
-+        if let date = FolderFocusEngine.resumeDate(config: config) {
++        if let date = FolderFocusEngine.quietStart(config: config, after: now) {
 +            return (strings.FolderFocus_StatusOverride(folderFocusFriendlyTime(date: date, now: now, config: config, presentationData: presentationData)).string, .resumeSchedule)
 +        } else {
 +            return (strings.FolderFocus_StatusLater, .resumeSchedule)
 +        }
 +    case .open:
-+        if let date = FolderFocusEngine.nextTransition(config: config, after: now) {
++        if let date = FolderFocusEngine.quietStart(config: config, after: now) {
 +            return (strings.FolderFocus_StatusOpen(folderFocusFriendlyTime(date: date, now: now, config: config, presentationData: presentationData)).string, nil)
 +        } else {
 +            return (strings.FolderFocus_StatusLater, nil)
@@ -1019,6 +1137,8 @@ index 00000000..6a8e65a4
 +            do {
 +                try config.validate()
 +            } catch let error as FolderFocusValidationError where error.issues == [.emptyDays] {
++            } catch _ where !config.enabled {
++                // Switched off, it silences nothing: that has to work whatever else is wrong with the schedule.
 +            } catch {
 +                Queue.mainQueue().async {
 +                    presentError(error)
@@ -1269,7 +1389,7 @@ index 00000000..6a8e65a4
 +        return (title, strings.FolderFocus_Panel_TapToUnmute, true)
 +    case .override:
 +        let title: String
-+        if let date = FolderFocusEngine.resumeDate(config: config) {
++        if let date = FolderFocusEngine.quietStart(config: config, after: now) {
 +            title = strings.FolderFocus_Panel_OnUntil(folderFocusCompactTime(date: date, now: now, config: config, presentationData: presentationData)).string
 +        } else {
 +            title = strings.FolderFocus_StatusLater
@@ -1281,7 +1401,7 @@ index 00000000..6a8e65a4
 +}
 diff --git a/submodules/ChatListUI/Sources/ChatListFolderQuietPanelComponent.swift b/submodules/ChatListUI/Sources/ChatListFolderQuietPanelComponent.swift
 new file mode 100644
-index 00000000..0785dd7a
+index 0000000..0785dd7
 --- /dev/null
 +++ b/submodules/ChatListUI/Sources/ChatListFolderQuietPanelComponent.swift
 @@ -0,0 +1,162 @@
@@ -1447,8 +1567,219 @@ index 00000000..0785dd7a
 +        return view.update(component: self, availableSize: availableSize, state: state, environment: environment, transition: transition)
 +    }
 +}
+diff --git a/submodules/ChatListUI/Sources/ChatListRecentPeersListItem.swift b/submodules/ChatListUI/Sources/ChatListRecentPeersListItem.swift
+index e7ce99a..6fc3140 100644
+--- a/submodules/ChatListUI/Sources/ChatListRecentPeersListItem.swift
++++ b/submodules/ChatListUI/Sources/ChatListRecentPeersListItem.swift
+@@ -8,6 +8,7 @@ import TelegramPresentationData
+ import ChatListSearchRecentPeersNode
+ import ContextUI
+ import AccountContext
++import TelegramUIPreferences
+ 
+ class ChatListRecentPeersListItem: ListViewItem {
+     var neighborDescriptor: AnyEquatable {
+@@ -124,6 +125,7 @@ class ChatListRecentPeersListItemNode: ListViewItemNode {
+                         peersNode = currentPeersNode
+                         peersNode.updateThemeAndStrings(theme: item.theme, strings: item.strings)
+                     } else {
++                        let engine = item.context.engine
+                         peersNode = ChatListSearchRecentPeersNode(
+                             accountPeerId: item.context.account.peerId,
+                             stateManager: item.context.account.stateManager,
+@@ -143,6 +145,9 @@ class ChatListRecentPeersListItemNode: ListViewItemNode {
+                             },
+                             isPeerSelected: { _ in
+                                 return false
++                            },
++                            quietPeerIds: { peerIds in
++                                return folderFocusQuietPeerIds(engine: engine, peerIds: peerIds)
+                             }
+                         )
+                         strongSelf.ready.set(peersNode.isReady)
+diff --git a/submodules/ChatListUI/Sources/ChatListSearchListPaneNode.swift b/submodules/ChatListUI/Sources/ChatListSearchListPaneNode.swift
+index 4fb16d5..9dcb0a5 100644
+--- a/submodules/ChatListUI/Sources/ChatListSearchListPaneNode.swift
++++ b/submodules/ChatListUI/Sources/ChatListSearchListPaneNode.swift
+@@ -65,20 +65,37 @@ private enum ChatListRecentEntry: Comparable, Identifiable {
+     }
+ 
+     case topPeers([EnginePeer], PresentationTheme, PresentationStrings)
+-    case peer(index: Int, peer: RecentlySearchedPeer, Section, PresentationTheme, PresentationStrings, PresentationDateTimeFormat, PresentationPersonNameOrder, PresentationPersonNameOrder, EngineGlobalNotificationSettings, PeerStoryStats?, Bool)
++    /// `isFolderQuiet`: the chat is in a folder that is in its quiet hours, so its unread badge is grey, as in the chat list.
++    case peer(index: Int, peer: RecentlySearchedPeer, Section, PresentationTheme, PresentationStrings, PresentationDateTimeFormat, PresentationPersonNameOrder, PresentationPersonNameOrder, EngineGlobalNotificationSettings, PeerStoryStats?, Bool, isFolderQuiet: Bool = false)
+     case footer(PresentationTheme, String)
+ 
+     var stableId: ChatListRecentEntryStableId {
+         switch self {
+         case .topPeers:
+             return .topPeers
+-        case let .peer(_, peer, section, _, _, _, _, _, _, _, _):
++        case let .peer(_, peer, section, _, _, _, _, _, _, _, _, _):
+             return .peerId(peer.peer.peerId, section)
+         case .footer:
+             return .footer
+         }
+     }
+ 
++    /// The chat, if its row has an unread badge.
++    var unreadPeerId: EnginePeer.Id? {
++        if case let .peer(_, peer, _, _, _, _, _, _, _, _, _, _) = self, peer.unreadCount > 0 {
++            return peer.peer.peerId
++        } else {
++            return nil
++        }
++    }
++
++    func withFolderQuiet(peerIds: Set<EnginePeer.Id>) -> ChatListRecentEntry {
++        guard case let .peer(index, peer, section, theme, strings, dateTimeFormat, sortOrder, displayOrder, globalNotificationSettings, storyStats, requiresPremiumForMessaging, _) = self else {
++            return self
++        }
++        return .peer(index: index, peer: peer, section, theme, strings, dateTimeFormat, sortOrder, displayOrder, globalNotificationSettings, storyStats, requiresPremiumForMessaging, isFolderQuiet: peerIds.contains(peer.peer.peerId))
++    }
++
+     static func ==(lhs: ChatListRecentEntry, rhs: ChatListRecentEntry) -> Bool {
+         switch lhs {
+             case let .topPeers(lhsPeers, lhsTheme, lhsStrings):
+@@ -96,8 +113,8 @@ private enum ChatListRecentEntry: Comparable, Identifiable {
+                 } else {
+                     return false
+                 }
+-            case let .peer(lhsIndex, lhsPeer, lhsSection, lhsTheme, lhsStrings, lhsTimeFormat, lhsSortOrder, lhsDisplayOrder, lhsGlobalNotificationsSettings, lhsStoryStats, lhsRequiresPremiumForMessaging):
+-                if case let .peer(rhsIndex, rhsPeer, rhsSection, rhsTheme, rhsStrings, rhsTimeFormat, rhsSortOrder, rhsDisplayOrder, rhsGlobalNotificationsSettings, rhsStoryStats, rhsRequiresPremiumForMessaging) = rhs, lhsPeer == rhsPeer && lhsSection == rhsSection && lhsIndex == rhsIndex, lhsTheme === rhsTheme, lhsStrings === rhsStrings && lhsTimeFormat == rhsTimeFormat && lhsSortOrder == rhsSortOrder && lhsDisplayOrder == rhsDisplayOrder && lhsGlobalNotificationsSettings == rhsGlobalNotificationsSettings && lhsStoryStats == rhsStoryStats && lhsRequiresPremiumForMessaging == rhsRequiresPremiumForMessaging {
++            case let .peer(lhsIndex, lhsPeer, lhsSection, lhsTheme, lhsStrings, lhsTimeFormat, lhsSortOrder, lhsDisplayOrder, lhsGlobalNotificationsSettings, lhsStoryStats, lhsRequiresPremiumForMessaging, lhsIsFolderQuiet):
++                if case let .peer(rhsIndex, rhsPeer, rhsSection, rhsTheme, rhsStrings, rhsTimeFormat, rhsSortOrder, rhsDisplayOrder, rhsGlobalNotificationsSettings, rhsStoryStats, rhsRequiresPremiumForMessaging, rhsIsFolderQuiet) = rhs, lhsPeer == rhsPeer && lhsSection == rhsSection && lhsIndex == rhsIndex, lhsTheme === rhsTheme, lhsStrings === rhsStrings && lhsTimeFormat == rhsTimeFormat && lhsSortOrder == rhsSortOrder && lhsDisplayOrder == rhsDisplayOrder && lhsGlobalNotificationsSettings == rhsGlobalNotificationsSettings && lhsStoryStats == rhsStoryStats && lhsRequiresPremiumForMessaging == rhsRequiresPremiumForMessaging && lhsIsFolderQuiet == rhsIsFolderQuiet {
+                     return true
+                 } else {
+                     return false
+@@ -115,11 +132,11 @@ private enum ChatListRecentEntry: Comparable, Identifiable {
+         switch lhs {
+             case .topPeers:
+                 return true
+-            case let .peer(lhsIndex, _, _, _, _, _, _, _, _, _, _):
++            case let .peer(lhsIndex, _, _, _, _, _, _, _, _, _, _, _):
+                 switch rhs {
+                 case .topPeers:
+                     return false
+-                case let .peer(rhsIndex, _, _, _, _, _, _, _, _, _, _):
++                case let .peer(rhsIndex, _, _, _, _, _, _, _, _, _, _, _):
+                     return lhsIndex <= rhsIndex
+                 case .footer:
+                     return true
+@@ -157,7 +174,7 @@ private enum ChatListRecentEntry: Comparable, Identifiable {
+                         gesture?.cancel()
+                     }
+                 })
+-            case let .peer(_, peer, section, theme, strings, timeFormat, nameSortOrder, nameDisplayOrder, globalNotificationSettings, storyStats, requiresPremiumForMessaging):
++            case let .peer(_, peer, section, theme, strings, timeFormat, nameSortOrder, nameDisplayOrder, globalNotificationSettings, storyStats, requiresPremiumForMessaging, isFolderQuiet):
+                 let primaryPeer: EnginePeer
+                 var chatPeer: EnginePeer?
+                 let maybeChatPeer = EnginePeer(peer.peer.peers[peer.peer.peerId]!)
+@@ -275,7 +292,7 @@ private enum ChatListRecentEntry: Comparable, Identifiable {
+ 
+                 var badge: ContactsPeerItemBadge?
+                 if peer.unreadCount > 0 {
+-                    badge = ContactsPeerItemBadge(count: peer.unreadCount, type: isMuted ? .inactive : .active)
++                    badge = ContactsPeerItemBadge(count: peer.unreadCount, type: isMuted || isFolderQuiet ? .inactive : .active)
+                 }
+ 
+                 let header: ChatListSearchItemHeader?
+@@ -3966,19 +3983,27 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
+             var requiresPremiumForMessagingPeerIds: [EnginePeer.Id] = []
+             // With `.displaySearchPeerDetails`: the peers whose presence and member count the second line shows.
+             var detailsPeerIds: [EnginePeer.Id] = []
++            // The peers whose row has an unread badge: it is grey while the chat's folder is in its quiet hours.
++            var unreadPeerIds: [EnginePeer.Id] = []
+             let displayDetails = peersFilter.contains(.displaySearchPeerDetails)
+             for item in items {
+                 switch item {
+-                case let .recentlySearchedPeer(peer, associatedPeer, _, _, _, _, _, _, _, _, _):
++                case let .recentlySearchedPeer(peer, associatedPeer, unreadBadge, _, _, _, _, _, _, _, _):
+                     storyStatsIds.append(peer.id)
++                    if unreadBadge != nil {
++                        unreadPeerIds.append(peer.id)
++                    }
+                     if displayDetails {
+                         detailsPeerIds.append((associatedPeer ?? peer).id)
+                     }
+                     if case let .user(user) = peer, user.flags.contains(.requirePremium) {
+                         requiresPremiumForMessagingPeerIds.append(peer.id)
+                     }
+-                case let .localPeer(peer, associatedPeer, _, _, _, _, _, _, _, _, _, _, _):
++                case let .localPeer(peer, associatedPeer, unreadBadge, _, _, _, _, _, _, _, _, _, _):
+                     storyStatsIds.append(peer.id)
++                    if unreadBadge != nil {
++                        unreadPeerIds.append(peer.id)
++                    }
+                     if displayDetails {
+                         detailsPeerIds.append((associatedPeer ?? peer).id)
+                     }
+@@ -4003,7 +4028,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
+             }
+             storyStatsIds.removeAll(where: { $0 == context.account.peerId })
+ 
+-            return context.engine.data.subscribe(
++            return combineLatest(context.engine.data.subscribe(
+                 EngineDataMap(
+                     storyStatsIds.map(TelegramEngine.EngineData.Item.Peer.StoryStats.init(id:))
+                 ),
+@@ -4016,9 +4041,10 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
+                 EngineDataMap(
+                     detailsPeerIds.map(TelegramEngine.EngineData.Item.Peer.ParticipantCount.init(id:))
+                 )
+-            )
+-            |> map { stats, requiresPremiumForMessaging, presences, participantCounts -> ([ChatListSearchEntry], Bool, String?)? in
+-                var requiresPremiumForMessaging = requiresPremiumForMessaging
++            ), folderFocusQuietPeerIds(engine: context.engine, peerIds: unreadPeerIds))
++            |> map { data, quietPeerIds -> ([ChatListSearchEntry], Bool, String?)? in
++                let (stats, isPremiumRequiredForMessaging, presences, participantCounts) = data
++                var requiresPremiumForMessaging = isPremiumRequiredForMessaging
+                 if !peersFilter.contains(.onlyWriteable) {
+                     requiresPremiumForMessaging = [:]
+                 } else {
+@@ -4036,13 +4062,17 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
+                     )
+                 }
+ 
++                let badge: (EnginePeer, (Int32, Bool)?) -> (Int32, Bool)? = { peer, unreadBadge in
++                    return unreadBadge.flatMap { ($0.0, $0.1 || quietPeerIds.contains(peer.id)) }
++                }
++
+                 var mappedItems = items
+                 for i in 0 ..< mappedItems.count {
+                     switch mappedItems[i] {
+                     case let .recentlySearchedPeer(peer, associatedPeer, unreadBadge, index, theme, strings, sortOrder, displayOrder, _, _, _):
+-                        mappedItems[i] = .recentlySearchedPeer(peer, associatedPeer, unreadBadge, index, theme, strings, sortOrder, displayOrder, stats[peer.id] ?? nil, requiresPremiumForMessaging[peer.id] ?? false, details(associatedPeer ?? peer))
++                        mappedItems[i] = .recentlySearchedPeer(peer, associatedPeer, badge(peer, unreadBadge), index, theme, strings, sortOrder, displayOrder, stats[peer.id] ?? nil, requiresPremiumForMessaging[peer.id] ?? false, details(associatedPeer ?? peer))
+                     case let .localPeer(peer, associatedPeer, unreadBadge, index, theme, strings, sortOrder, displayOrder, expandType, _, _, isSelf, _):
+-                        mappedItems[i] = .localPeer(peer, associatedPeer, unreadBadge, index, theme, strings, sortOrder, displayOrder, expandType, stats[peer.id] ?? nil, requiresPremiumForMessaging[peer.id] ?? false, isSelf, details(associatedPeer ?? peer))
++                        mappedItems[i] = .localPeer(peer, associatedPeer, badge(peer, unreadBadge), index, theme, strings, sortOrder, displayOrder, expandType, stats[peer.id] ?? nil, requiresPremiumForMessaging[peer.id] ?? false, isSelf, details(associatedPeer ?? peer))
+                     case let .globalPeer(peer, unreadBadge, index, theme, strings, sortOrder, displayOrder, expandType, _, _, searchQuery):
+                         mappedItems[i] = .globalPeer(peer, unreadBadge, index, theme, strings, sortOrder, displayOrder, expandType, stats[peer.peer.id] ?? nil, requiresPremiumForMessaging[peer.peer.id] ?? false, searchQuery)
+                     case let .message(message, peer, combinedPeerReadState, threadInfo, presentationData, totalCount, selected, displayCustomHeader, key, resourceId, section, allPaused, _, _, searchScope):
+@@ -4695,6 +4725,20 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
+             self.updatedRecentPeersDisposable.set(context.engine.peers.managedUpdatedRecentPeers().startStrict())
+         }
+ 
++        // The unread badges of chats whose folder is in its quiet hours are grey, as in the chat list.
++        recentItems = recentItems
++        |> mapToSignal { recentItems -> Signal<RecentItems, NoError> in
++            return folderFocusQuietPeerIds(engine: context.engine, peerIds: recentItems.entries.compactMap { $0.unreadPeerId })
++            |> map { quietPeerIds -> RecentItems in
++                if quietPeerIds.isEmpty {
++                    return recentItems
++                }
++                var recentItems = recentItems
++                recentItems.entries = recentItems.entries.map { $0.withFolderQuiet(peerIds: quietPeerIds) }
++                return recentItems
++            }
++        }
++
+         self.recentDisposable.set((combineLatest(queue: .mainQueue(),
+             presentationDataPromise.get(),
+             recentItems
 diff --git a/submodules/ChatListUI/Sources/Node/ChatListItem.swift b/submodules/ChatListUI/Sources/Node/ChatListItem.swift
-index fda06c0c..259718d0 100644
+index fda06c0..259718d 100644
 --- a/submodules/ChatListUI/Sources/Node/ChatListItem.swift
 +++ b/submodules/ChatListUI/Sources/Node/ChatListItem.swift
 @@ -166,6 +166,9 @@ public enum ChatListItemContent {
@@ -1531,7 +1862,7 @@ index fda06c0c..259718d0 100644
                      } else {
                          currentMentionBadgeImage = PresentationResourcesChatList.badgeBackgroundPollVotes(item.presentationData.theme, diameter: badgeDiameter)
 diff --git a/submodules/ChatListUI/Sources/Node/ChatListNode.swift b/submodules/ChatListUI/Sources/Node/ChatListNode.swift
-index ab60a3b2..b30c34c2 100644
+index ab60a3b..b30c34c 100644
 --- a/submodules/ChatListUI/Sources/Node/ChatListNode.swift
 +++ b/submodules/ChatListUI/Sources/Node/ChatListNode.swift
 @@ -624,7 +624,8 @@ private func mappedInsertEntries(context: AccountContext, nodeInteraction: ChatL
@@ -1576,7 +1907,7 @@ index ab60a3b2..b30c34c2 100644
                  rawEntries.append(allThreadsEntry)
                  rawEntries.sort()
 diff --git a/submodules/ChatListUI/Sources/Node/ChatListNodeEntries.swift b/submodules/ChatListUI/Sources/Node/ChatListNodeEntries.swift
-index 4be7bbd8..c037ca39 100644
+index 4be7bbd..d965597 100644
 --- a/submodules/ChatListUI/Sources/Node/ChatListNodeEntries.swift
 +++ b/submodules/ChatListUI/Sources/Node/ChatListNodeEntries.swift
 @@ -4,6 +4,7 @@ import TelegramCore
@@ -1593,7 +1924,7 @@ index 4be7bbd8..c037ca39 100644
          
 +        /// The chat is in a folder that is in its quiet hours (`ChatListItemContent.PeerData.isFolderQuiet`).
 +        public internal(set) var isFolderQuiet: Bool = false
-+        
++
          public static func ==(lhs: PeerEntryData, rhs: PeerEntryData) -> Bool {
 +            if lhs.isFolderQuiet != rhs.isFolderQuiet {
 +                return false
@@ -1630,7 +1961,7 @@ index 4be7bbd8..c037ca39 100644
 +    }
 +}
 diff --git a/submodules/ChatListUI/Sources/Node/ChatListNodeLocation.swift b/submodules/ChatListUI/Sources/Node/ChatListNodeLocation.swift
-index d2f664c4..eb7e1ecc 100644
+index d2f664c..eb7e1ec 100644
 --- a/submodules/ChatListUI/Sources/Node/ChatListNodeLocation.swift
 +++ b/submodules/ChatListUI/Sources/Node/ChatListNodeLocation.swift
 @@ -109,94 +109,6 @@ private func chatListNodeViewUpdateWithCommunitySummaries(account: Account, upda
@@ -1730,7 +2061,7 @@ index d2f664c4..eb7e1ecc 100644
  /// chats bypass its rules (`ChatListFilterPredicate.includes`), so the mode moves them into the `include` closure,
 diff --git a/submodules/FolderFocus/BUILD b/submodules/FolderFocus/BUILD
 new file mode 100644
-index 00000000..ced657fb
+index 0000000..ced657f
 --- /dev/null
 +++ b/submodules/FolderFocus/BUILD
 @@ -0,0 +1,31 @@
@@ -1767,7 +2098,7 @@ index 00000000..ced657fb
 +)
 diff --git a/submodules/FolderFocus/Package.swift b/submodules/FolderFocus/Package.swift
 new file mode 100644
-index 00000000..44bfeeb5
+index 0000000..44bfeeb
 --- /dev/null
 +++ b/submodules/FolderFocus/Package.swift
 @@ -0,0 +1,14 @@
@@ -1787,7 +2118,7 @@ index 00000000..44bfeeb5
 +)
 diff --git a/submodules/FolderFocus/Sources/FolderFocusConfig.swift b/submodules/FolderFocus/Sources/FolderFocusConfig.swift
 new file mode 100644
-index 00000000..7d04557f
+index 0000000..7d04557
 --- /dev/null
 +++ b/submodules/FolderFocus/Sources/FolderFocusConfig.swift
 @@ -0,0 +1,168 @@
@@ -1961,10 +2292,10 @@ index 00000000..7d04557f
 +}
 diff --git a/submodules/FolderFocus/Sources/FolderFocusEngine.swift b/submodules/FolderFocus/Sources/FolderFocusEngine.swift
 new file mode 100644
-index 00000000..c32dbaa5
+index 0000000..0b635db
 --- /dev/null
 +++ b/submodules/FolderFocus/Sources/FolderFocusEngine.swift
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,212 @@
 +import Foundation
 +
 +public enum FolderFocusMode: String, Codable, Equatable, Sendable {
@@ -2037,6 +2368,9 @@ index 00000000..c32dbaa5
 +/// `FolderFocusConfig.validate()` at the edges. An unknown zone falls back to the device zone and a
 +/// start == end schedule never counts as working. A schedule without any day is one still being set up: it silences
 +/// nothing (mode `.disabled`) until a day is chosen.
++///
++/// "Unmute for 1 Hour" (`overrideUntil`) only lifts quiet hours: during working hours there is nothing to lift, so the
++/// mode is `.open` whether or not such an hour is still running.
 +public enum FolderFocusEngine {
 +    /// How far ahead `nextTransition` looks (covers weekly cycles plus DST/zone jumps).
 +    public static let scanHorizon: TimeInterval = 9 * 86_400
@@ -2064,22 +2398,26 @@ index 00000000..c32dbaa5
 +            reason: reason, folderMode: folder.mode, isTarget: isTarget, isVIP: isVIP, manualMuted: isManuallyMuted)
 +    }
 +
-+    /// Next instant at which the mode changes: the exact override expiry while overriding,
-+    /// otherwise the first scheduled minute (within 9 days) whose working/quiet status differs.
++    /// Next instant at which the mode changes: the first scheduled minute (within 9 days) whose
++    /// working/quiet status differs, or the exact override expiry if that comes first while overriding.
 +    /// Disabled schedules have no transition. DST gaps/overlaps are handled by testing each candidate
 +    /// with the same predicate as `evaluate`.
 +    public static func nextTransition(config: FolderFocusConfig, after date: Date) -> Date? {
 +        guard config.enabled, !config.days.isEmpty else { return nil }
-+        if let until = config.overrideUntil, until > date { return until }
-+        return scheduleToggle(config, calendar(for: config), after: date)
++        let toggle = scheduleToggle(config, calendar(for: config), after: date)
++        if evaluate(config: config, at: date).mode == .override, let until = config.overrideUntil {
++            return min(until, toggle ?? until)
++        }
++        return toggle
 +    }
 +
-+    /// When quiet hours actually resume during an override. Nil without an override (or when
-+    /// disabled). If the schedule is already focused at the override end, that end; otherwise the
-+    /// next scheduled quiet start after it (e.g. override ends 10:30, work 10-19 -> 19:00).
-+    public static func resumeDate(config: FolderFocusConfig) -> Date? {
-+        guard config.enabled, !config.days.isEmpty, let end = config.overrideUntil else { return nil }
++    /// When quiet hours begin next, for a folder that is not quiet at `date` (nil when disabled). Without an unmuted hour
++    /// that is the next scheduled quiet start. With one, its end if the schedule is quiet by then; otherwise the next
++    /// scheduled quiet start after it (e.g. the hour ends 10:30, work 10-19 -> 19:00).
++    public static func quietStart(config: FolderFocusConfig, after date: Date) -> Date? {
++        guard config.enabled, !config.days.isEmpty else { return nil }
 +        let cal = calendar(for: config)
++        guard let end = config.overrideUntil, end > date else { return scheduleToggle(config, cal, after: date) }
 +        if !isWorking(config, localTime(cal, end)) { return end }
 +        return scheduleToggle(config, cal, after: end)
 +    }
@@ -2111,8 +2449,8 @@ index 00000000..c32dbaa5
 +    private static func state(_ config: FolderFocusConfig, _ date: Date, _ local: FolderFocusLocalTime) -> FolderFocusState {
 +        let mode: FolderFocusMode, reason: FolderFocusReason
 +        if !config.enabled || config.days.isEmpty { mode = .disabled; reason = .focusDisabled }
-+        else if let until = config.overrideUntil, until > date { mode = .override; reason = .temporaryOverride }
 +        else if isWorking(config, local) { mode = .open; reason = .workingHours }
++        else if let until = config.overrideUntil, until > date { mode = .override; reason = .temporaryOverride }
 +        else { mode = .focused; reason = .outsideSchedule }
 +        return FolderFocusState(
 +            mode: mode, allowNotifications: mode != .focused, hideBadge: mode == .focused && config.hideBadge,
@@ -2121,10 +2459,9 @@ index 00000000..c32dbaa5
 +
 +    /// First whole minute after `date` (within the horizon) whose working status differs from `date`'s.
 +    ///
-+    /// The status can only change at a window's start or end minute, so only those are tried: at most four per day
-+    /// (each wall-clock time once, plus its second occurrence when the clocks go back), about 40 calendar lookups
-+    /// instead of a scan of every minute of nine days. A start or end that falls into a skipped hour resolves to the
-+    /// first minute after the gap (`.nextTime`), which is when the status changes there.
++    /// The status can only change at a window's start or end minute, or where the local clock jumps, so only those are
++    /// tried. A backward jump repeats part of the day: it can move across the start or end without landing on either, and
++    /// a start or end inside the repeated part comes a second time.
 +    private static func scheduleToggle(_ config: FolderFocusConfig, _ cal: Calendar, after date: Date) -> Date? {
 +        if config.startMinute == config.endMinute || config.days.isEmpty {
 +            return nil
@@ -2133,25 +2470,37 @@ index 00000000..c32dbaa5
 +        let limit = date.addingTimeInterval(scanHorizon)
 +        let firstDay = cal.startOfDay(for: date)
 +        var candidates: [Date] = []
++        // Clock changes from a day back, as the first pass through a repeated part may already be over.
++        var repeats: [(jump: Date, length: TimeInterval)] = []
++        var cursor = date.addingTimeInterval(-24.0 * 60.0 * 60.0)
++        while let jump = cal.timeZone.nextDaylightSavingTimeTransition(after: cursor), jump > cursor, jump <= limit {
++            candidates.append(jump)
++            let length = cal.timeZone.secondsFromGMT(for: jump.addingTimeInterval(-1.0)) - cal.timeZone.secondsFromGMT(for: jump)
++            if length > 0 {
++                repeats.append((jump, TimeInterval(length)))
++            }
++            cursor = jump
++        }
 +        for dayOffset in -1 ... 9 {
 +            guard let day = cal.date(byAdding: .day, value: dayOffset, to: firstDay) else {
 +                continue
 +            }
-+            let searchStart = day.addingTimeInterval(-1.0)
++            // Where the clocks go forward at midnight that day starts at 1:00, the days around it still at 0:00.
++            let searchStart = cal.startOfDay(for: day).addingTimeInterval(-1.0)
 +            for minute in [config.startMinute, config.endMinute] {
 +                let components = DateComponents(hour: minute / 60, minute: minute % 60, second: 0)
-+                for repeatedTimePolicy in [Calendar.RepeatedTimePolicy.first, .last] {
-+                    guard let candidate = cal.nextDate(after: searchStart, matching: components, matchingPolicy: .nextTime, repeatedTimePolicy: repeatedTimePolicy, direction: .forward) else {
-+                        continue
-+                    }
-+                    if candidate > date && candidate <= limit {
-+                        candidates.append(candidate)
-+                    }
++                guard let candidate = cal.nextDate(after: searchStart, matching: components, matchingPolicy: .nextTime, repeatedTimePolicy: .first, direction: .forward) else {
++                    continue
++                }
++                candidates.append(candidate)
++                // Worked out here: `Calendar` does not find the second occurrence when the clocks go back half an hour.
++                for (jump, length) in repeats where candidate < jump && candidate >= jump.addingTimeInterval(-length) {
++                    candidates.append(candidate.addingTimeInterval(length))
 +                }
 +            }
 +        }
 +        candidates.sort()
-+        for candidate in candidates {
++        for candidate in candidates where candidate > date && candidate <= limit {
 +            if isWorking(config, localTime(cal, candidate)) != current {
 +                return candidate
 +            }
@@ -2161,7 +2510,7 @@ index 00000000..c32dbaa5
 +}
 diff --git a/submodules/FolderFocus/Sources/FolderFocusUnread.swift b/submodules/FolderFocus/Sources/FolderFocusUnread.swift
 new file mode 100644
-index 00000000..d11bd8ec
+index 0000000..d11bd8e
 --- /dev/null
 +++ b/submodules/FolderFocus/Sources/FolderFocusUnread.swift
 @@ -0,0 +1,60 @@
@@ -2227,10 +2576,10 @@ index 00000000..d11bd8ec
 +}
 diff --git a/submodules/FolderFocus/Tests/FolderFocusTests.swift b/submodules/FolderFocus/Tests/FolderFocusTests.swift
 new file mode 100644
-index 00000000..ae9ae1d5
+index 0000000..2af94f4
 --- /dev/null
 +++ b/submodules/FolderFocus/Tests/FolderFocusTests.swift
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,503 @@
 +import XCTest
 +import FolderFocus
 +
@@ -2354,7 +2703,7 @@ index 00000000..ae9ae1d5
 +    // 8
 +    func testOverrideExpirationReturnsToCurrentSchedule() {
 +        let c = cfg { $0.overrideUntil = d("2026-12-11T07:30:00Z") }
-+        XCTAssertEqual(mode(c, "2026-12-11T07:29:00Z"), .override)
++        XCTAssertEqual(mode(c, "2026-12-11T05:59:59Z"), .override) // Fri 09:59:59 Dubai
 +        XCTAssertEqual(mode(c, "2026-12-11T07:30:00Z"), .open)
 +    }
 +
@@ -2509,37 +2858,58 @@ index 00000000..ae9ae1d5
 +        XCTAssertEqual(mode(c, "2026-12-11T12:00:00Z"), .disabled)
 +        XCTAssertEqual(mode(c, "2026-12-11T20:00:00Z"), .disabled)
 +        XCTAssertNil(FolderFocusEngine.nextTransition(config: c, after: d("2026-12-11T12:00:00Z")))
-+        XCTAssertNil(FolderFocusEngine.resumeDate(config: cfg { $0.days = []; $0.overrideUntil = d("2026-12-14T06:30:00Z") }))
++        XCTAssertNil(FolderFocusEngine.quietStart(config: cfg { $0.days = []; $0.overrideUntil = d("2026-12-14T06:30:00Z") }, after: d("2026-12-14T06:00:00Z")))
 +    }
 +
-+    func testResumeDateWhenWorkingHoursStillOpenAtOverrideEnd() {
-+        // Override started Mon 09:30 Dubai, ends 10:30; work starts 10:00 -> quiet resumes at 19:00 (15:00Z).
-+        let c = cfg { $0.overrideUntil = d("2026-12-14T06:30:00Z") } // Mon 10:30 Dubai
-+        XCTAssertEqual(mode(c, "2026-12-14T05:30:00Z"), .override)   // Mon 09:30
-+        XCTAssertEqual(iso(FolderFocusEngine.resumeDate(config: c)), "2026-12-14T15:00:00Z")
-+        // nextTransition still reports the override end (mode changes override -> open).
-+        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-12-14T05:30:00Z"))),
-+                       "2026-12-14T06:30:00Z")
++    /// During working hours there is nothing to lift: a "Resume Quiet Hours" shown then would do nothing.
++    func testUnmutedHourEndsWhereWorkingHoursBegin() {
++        // Unmuted Mon 09:30 Dubai, until 10:30; work starts 10:00.
++        let c = cfg { $0.overrideUntil = d("2026-12-14T06:30:00Z") }
++        XCTAssertEqual(mode(c, "2026-12-14T05:30:00Z"), .override)
++        XCTAssertEqual(mode(c, "2026-12-14T06:00:00Z"), .open)
++        XCTAssertEqual(mode(c, "2026-12-14T06:29:59Z"), .open)
++        XCTAssertEqual(mode(c, "2026-12-14T06:30:00Z"), .open)
++        XCTAssertNil(FolderFocusEngine.evaluate(config: c, at: d("2026-12-14T06:10:00Z")).overrideUntil)
++        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-12-14T05:30:00Z"))), "2026-12-14T06:00:00Z")
++        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-12-14T06:10:00Z"))), "2026-12-14T15:00:00Z")
++        for moment in ["2026-12-14T05:30:00Z", "2026-12-14T06:10:00Z", "2026-12-14T06:30:00Z"] {
++            XCTAssertEqual(iso(FolderFocusEngine.quietStart(config: c, after: d(moment))), "2026-12-14T15:00:00Z", moment)
++        }
 +    }
 +
-+    func testResumeDateWhenScheduleAlreadyFocusedAtOverrideEnd() {
++    /// Working hours shorter than the hour: it lifts quiet hours again after them.
++    func testUnmutedHourAcrossShortWorkingHours() {
++        let c = cfg { $0.startMinute = 600; $0.endMinute = 615; $0.overrideUntil = d("2026-12-14T06:30:00Z") } // 10:00-10:15
++        XCTAssertEqual(mode(c, "2026-12-14T05:59:00Z"), .override)
++        XCTAssertEqual(mode(c, "2026-12-14T06:14:59Z"), .open)
++        XCTAssertEqual(mode(c, "2026-12-14T06:15:00Z"), .override)
++        XCTAssertEqual(mode(c, "2026-12-14T06:30:00Z"), .focused)
++        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-12-14T06:05:00Z"))), "2026-12-14T06:15:00Z")
++        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-12-14T06:15:00Z"))), "2026-12-14T06:30:00Z")
++        XCTAssertEqual(iso(FolderFocusEngine.quietStart(config: c, after: d("2026-12-14T06:05:00Z"))), "2026-12-14T06:30:00Z")
++    }
++
++    func testQuietStartWhenScheduleAlreadyFocusedAtOverrideEnd() {
++        let now = d("2026-12-11T15:30:00Z") // Fri 19:30 Dubai
 +        let end = d("2026-12-11T16:00:15Z", ms: 500) // Fri 20:00:15.5 Dubai, outside 10-19
-+        let c = cfg { $0.overrideUntil = end }
-+        XCTAssertEqual(FolderFocusEngine.resumeDate(config: c), end)
++        XCTAssertEqual(FolderFocusEngine.quietStart(config: cfg { $0.overrideUntil = end }, after: now), end)
 +        // Saturday override end -> still the override end.
 +        let sat = d("2026-12-12T09:00:00Z")
-+        XCTAssertEqual(FolderFocusEngine.resumeDate(config: cfg { $0.overrideUntil = sat }), sat)
++        XCTAssertEqual(FolderFocusEngine.quietStart(config: cfg { $0.overrideUntil = sat }, after: now), sat)
 +    }
 +
-+    func testResumeDateEdgeCases() {
-+        XCTAssertNil(FolderFocusEngine.resumeDate(config: cfg()))
-+        XCTAssertNil(FolderFocusEngine.resumeDate(config: cfg { $0.enabled = false; $0.overrideUntil = d("2026-12-14T06:30:00Z") }))
++    func testQuietStartEdgeCases() {
++        let now = d("2026-12-14T14:30:00Z") // Mon 18:30 Dubai
++        // Without an unmuted hour, or with one that is over: the next scheduled quiet start.
++        XCTAssertEqual(iso(FolderFocusEngine.quietStart(config: cfg(), after: now)), "2026-12-14T15:00:00Z")
++        XCTAssertEqual(iso(FolderFocusEngine.quietStart(config: cfg { $0.overrideUntil = now }, after: now)), "2026-12-14T15:00:00Z")
++        XCTAssertNil(FolderFocusEngine.quietStart(config: cfg { $0.enabled = false; $0.overrideUntil = d("2026-12-14T15:30:00Z") }, after: now))
 +        // Override ending exactly at the quiet start (19:00 Dubai = 15:00Z) is already focused.
 +        let atQuiet = d("2026-12-14T15:00:00Z")
-+        XCTAssertEqual(FolderFocusEngine.resumeDate(config: cfg { $0.overrideUntil = atQuiet }), atQuiet)
++        XCTAssertEqual(FolderFocusEngine.quietStart(config: cfg { $0.overrideUntil = atQuiet }, after: now), atQuiet)
 +        // One second earlier it is still working -> quiet resumes at 15:00Z.
 +        let before = d("2026-12-14T14:59:59Z")
-+        XCTAssertEqual(iso(FolderFocusEngine.resumeDate(config: cfg { $0.overrideUntil = before })), "2026-12-14T15:00:00Z")
++        XCTAssertEqual(iso(FolderFocusEngine.quietStart(config: cfg { $0.overrideUntil = before }, after: now)), "2026-12-14T15:00:00Z")
 +    }
 +
 +    func testCodableRoundTrip() throws {
@@ -2599,8 +2969,79 @@ index 00000000..ae9ae1d5
 +        XCTAssertThrowsError(try c.validate())
 +    }
 +
-+    /// `nextTransition` only tries window edges; it must agree with a scan of every minute, including the days the
-+    /// clocks change in zones with daylight saving time.
++    func testFallBackCanCloseAnOpenWindowAtTheClockJump() {
++        let c = FolderFocusConfig(folderId: 1, timeZoneIdentifier: "America/New_York", days: Set(1...7), startMinute: 90, endMinute: 210)
++        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-11-01T05:45:00Z"))), "2026-11-01T06:00:00Z")
++        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-11-01T06:00:00Z"))), "2026-11-01T06:30:00Z")
++    }
++
++    func testFallBackCanReopenAnEndedWindowAtTheClockJump() {
++        let c = FolderFocusConfig(folderId: 1, timeZoneIdentifier: "America/New_York", days: Set(1...7), startMinute: 30, endMinute: 90)
++        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-11-01T05:45:00Z"))), "2026-11-01T06:00:00Z")
++    }
++
++    func testFallBackInBerlin() {
++        let c = FolderFocusConfig(folderId: 1, timeZoneIdentifier: "Europe/Berlin", days: Set(1...7), startMinute: 150, endMinute: 210)
++        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-10-25T00:45:00Z"))), "2026-10-25T01:00:00Z")
++    }
++
++    func testHalfHourFallBackOnLordHoweIsland() {
++        let c = FolderFocusConfig(folderId: 1, timeZoneIdentifier: "Australia/Lord_Howe", days: Set(1...7), startMinute: 105, endMinute: 210)
++        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-04-04T14:55:00Z"))), "2026-04-04T15:00:00Z")
++        // 1:45 comes a second time after the clocks went back from 2:00 to 1:30.
++        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-04-04T15:00:00Z"))), "2026-04-04T15:15:00Z")
++        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-04-04T15:10:00Z"))), "2026-04-04T15:15:00Z")
++    }
++
++    /// In Cairo the clocks go forward at midnight: April 24, 2026 starts at 1:00. The end at 0:30 of the next day must not
++    /// be taken for the one a day later.
++    func testDayThatStartsAtOneDoesNotHideAnEdgeAfterTheNextMidnight() {
++        let c = FolderFocusConfig(folderId: 1, timeZoneIdentifier: "Africa/Cairo", days: Set(1...7), startMinute: 1020, endMinute: 30)
++        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: c, after: d("2026-04-24T14:00:00Z"))), "2026-04-24T21:30:00Z")
++    }
++
++    /// Every clock change of 2026 and 2027 in every zone the system knows, against a scan of the local minutes that shares
++    /// no code with the engine. The windows start and end around the change.
++    func testNextTransitionAroundEveryClockChange() {
++        let from = d("2026-01-01T00:00:00Z"), to = d("2027-12-31T00:00:00Z")
++        var seen = Set<String>()
++        for identifier in TimeZone.knownTimeZoneIdentifiers.sorted() {
++            guard let zone = TimeZone(identifier: identifier) else {
++                continue
++            }
++            var cursor = from
++            while let jump = zone.nextDaylightSavingTimeTransition(after: cursor), jump > cursor, jump < to {
++                cursor = jump
++                // Zones that change their clocks at the same moment by the same rule are one case.
++                guard seen.insert("\(jump.timeIntervalSince1970) \(zone.secondsFromGMT(for: jump.addingTimeInterval(-1.0))) \(zone.secondsFromGMT(for: jump))").inserted else {
++                    continue
++                }
++                let first = jump.addingTimeInterval(-26.0 * 3600.0)
++                let minutes = (0 ..< 60 * 24 * 4).map { index -> (time: Int, weekday: Int) in
++                    let date = first.addingTimeInterval(Double(index) * 60.0)
++                    let local = Int(date.timeIntervalSince1970) + zone.secondsFromGMT(for: date)
++                    return (local % 86400 / 60, (local / 86400 + 3) % 7 + 1)
++                }
++                let jumpIndex = 26 * 60
++                let jumpTime = minutes[jumpIndex].time
++                for (startOffset, endOffset) in [(-45, 15), (-15, 45), (10, 40), (-600, 20), (20, 600), (-70, -10)] {
++                    let start = (jumpTime + startOffset + 1440) % 1440, end = (jumpTime + endOffset + 1440) % 1440
++                    let config = FolderFocusConfig(folderId: 1, timeZoneIdentifier: identifier, days: Set(1 ... 7), startMinute: start, endMinute: end)
++                    let isWorking = minutes.map { start < end ? $0.time >= start && $0.time < end : $0.time >= start || $0.time < end }
++                    for index in [jumpIndex - 100, jumpIndex - 20, jumpIndex, jumpIndex + 10, jumpIndex + 70, jumpIndex + 800] {
++                        guard let expected = isWorking[(index + 1)...].firstIndex(of: !isWorking[index]) else {
++                            continue
++                        }
++                        let now = first.addingTimeInterval(Double(index) * 60.0)
++                        XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: config, after: now)), iso(first.addingTimeInterval(Double(expected) * 60.0)), "\(identifier) \(config.startString)-\(config.endString) at \(now)")
++                    }
++                }
++            }
++        }
++        XCTAssertGreaterThan(seen.count, 50)
++    }
++
++    /// The optimized search must agree with a minute-by-minute scan across clock changes.
 +    func testNextTransitionMatchesMinuteScan() {
 +        func scan(_ config: FolderFocusConfig, after date: Date) -> Date? {
 +            let start = FolderFocusEngine.evaluate(config: config, at: date).mode
@@ -2633,13 +3074,18 @@ index 00000000..ae9ae1d5
 +            for instant in instants {
 +                let now = d(instant)
 +                XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: config, after: now)), iso(scan(config, after: now)), "\(config) at \(instant)")
++                // The same with an unmuted hour, whose end is found although it is not on a schedule edge.
++                let minute = (now.timeIntervalSince1970 / 60.0).rounded(.down) * 60.0
++                config.overrideUntil = Date(timeIntervalSince1970: minute + 60.0 * Double(Int.random(in: 1 ... 60, using: &generator)))
++                XCTAssertEqual(iso(FolderFocusEngine.nextTransition(config: config, after: now)), iso(scan(config, after: now)), "\(config) at \(instant)")
++                config.overrideUntil = nil
 +            }
 +        }
 +    }
 +}
 diff --git a/submodules/FolderFocus/Tests/FolderFocusUnreadTests.swift b/submodules/FolderFocus/Tests/FolderFocusUnreadTests.swift
 new file mode 100644
-index 00000000..668e8f82
+index 0000000..668e8f8
 --- /dev/null
 +++ b/submodules/FolderFocus/Tests/FolderFocusUnreadTests.swift
 @@ -0,0 +1,69 @@
@@ -2713,7 +3159,7 @@ index 00000000..668e8f82
 +    }
 +}
 diff --git a/submodules/Postbox/AllowedImporters.txt b/submodules/Postbox/AllowedImporters.txt
-index 7bcf2a91..1768c56e 100644
+index 7bcf2a9..1768c56 100644
 --- a/submodules/Postbox/AllowedImporters.txt
 +++ b/submodules/Postbox/AllowedImporters.txt
 @@ -9,6 +9,7 @@
@@ -2725,26 +3171,27 @@ index 7bcf2a91..1768c56e 100644
  Telegram/SiriIntents/IntentContacts.swift
  Telegram/SiriIntents/IntentHandler.swift
 diff --git a/submodules/Postbox/Sources/ChatListIndexTable.swift b/submodules/Postbox/Sources/ChatListIndexTable.swift
-index f68d7437..8a92be8e 100644
+index f68d743..b138670 100644
 --- a/submodules/Postbox/Sources/ChatListIndexTable.swift
 +++ b/submodules/Postbox/Sources/ChatListIndexTable.swift
-@@ -711,6 +711,55 @@ final class ChatListIndexTable: Table {
+@@ -711,6 +711,56 @@ final class ChatListIndexTable: Table {
          }
      }
      
 +    /// The chats of a group that `ChatListTotalUnreadState.filteredCounters` counts right now, each with its share of the
 +    /// counters. The same rules as the incremental update above: a thread-based chat by its topics, a secret chat by its
-+    /// user's contact status and notification settings. One pass over the group's index; nothing is read for a chat
-+    /// without unread messages except its (cached) read state.
++    /// user's contact status and notification settings. One pass over the group's index. Every chat costs a look at its peer
++    /// and its read state (a chat with topics: its cached data and the summary of its topics), which stay in memory once
++    /// read; nothing more is read for a chat without unread messages.
 +    func countedUnreadChats(postbox: PostboxImpl, currentTransaction: Transaction, groupId: PeerGroupId) -> [ChatListCountedUnreadChat] {
 +        let globalNotificationSettings = postbox.getGlobalNotificationSettings(transaction: currentTransaction)
-+        
++
 +        var result: [ChatListCountedUnreadChat] = []
 +        postbox.chatListTable.forEachPeer(groupId: groupId, { peerId in
 +            guard let peer = postbox.peerTable.get(peerId) else {
 +                return
 +            }
-+            
++
 +            var isThreadBased = postbox.seedConfiguration.peerSummaryIsThreadBased(peer, peer.associatedPeerId.flatMap(postbox.peerTable.get)).value
 +            if isThreadBased, let cachedData = postbox.cachedPeerDataTable.get(peerId), postbox.seedConfiguration.decodeDisplayPeerAsRegularChat(cachedData) {
 +                isThreadBased = false
@@ -2761,11 +3208,11 @@ index f68d7437..8a92be8e 100644
 +                }
 +                messageCount = max(state.count, state.markedUnread ? 1 : 0)
 +            }
-+            
++
 +            guard let (includedGroupId, _) = self.get(peerId: peerId).includedIndex(peerId: peerId), includedGroupId == groupId else {
 +                return
 +            }
-+            
++
 +            let notificationPeerId: PeerId
 +            if let associatedPeerId = peer.associatedPeerId, peer.associatedPeerOverridesIdentity {
 +                notificationPeerId = associatedPeerId
@@ -2780,12 +3227,12 @@ index f68d7437..8a92be8e 100644
 +        })
 +        return result
 +    }
-+    
++
      func debugReindexUnreadCounts(postbox: PostboxImpl, currentTransaction: Transaction) -> ([PeerGroupId: ChatListTotalUnreadState], [PeerGroupId: PeerGroupUnreadCountersCombinedSummary]) {
          let globalNotificationSettings = postbox.getGlobalNotificationSettings(transaction: currentTransaction)
          
 diff --git a/submodules/Postbox/Sources/GroupMessageStatsTable.swift b/submodules/Postbox/Sources/GroupMessageStatsTable.swift
-index 4feb2534..e75d0b75 100644
+index 4feb253..e75d0b7 100644
 --- a/submodules/Postbox/Sources/GroupMessageStatsTable.swift
 +++ b/submodules/Postbox/Sources/GroupMessageStatsTable.swift
 @@ -141,6 +141,14 @@ public struct ChatListTotalUnreadState: PostboxCoding, Equatable {
@@ -2804,7 +3251,7 @@ index 4feb2534..e75d0b75 100644
      private var cachedEntries: [PeerGroupId: PeerGroupUnreadCountersCombinedSummary]?
      private var updatedGroupIds = Set<PeerGroupId>()
 diff --git a/submodules/Postbox/Sources/Postbox.swift b/submodules/Postbox/Sources/Postbox.swift
-index f16f0092..bcb7b0c7 100644
+index f16f009..ba9cc44 100644
 --- a/submodules/Postbox/Sources/Postbox.swift
 +++ b/submodules/Postbox/Sources/Postbox.swift
 @@ -1115,6 +1115,16 @@ public final class Transaction {
@@ -2820,12 +3267,12 @@ index f16f0092..bcb7b0c7 100644
 +            return []
 +        }
 +    }
-+    
++
      public func getTotalUnreadState(groupId: PeerGroupId) -> ChatListTotalUnreadState {
          assert(!self.disposed)
          if let postbox = self.postbox {
 diff --git a/submodules/TelegramCore/Sources/Account/Account.swift b/submodules/TelegramCore/Sources/Account/Account.swift
-index c3f81b5f..9e91e534 100644
+index c3f81b5..9e91e53 100644
 --- a/submodules/TelegramCore/Sources/Account/Account.swift
 +++ b/submodules/TelegramCore/Sources/Account/Account.swift
 @@ -1315,6 +1315,10 @@ public class Account {
@@ -2840,7 +3287,7 @@ index c3f81b5f..9e91e534 100644
      }
      
 diff --git a/submodules/TelegramCore/Sources/Network/Network.swift b/submodules/TelegramCore/Sources/Network/Network.swift
-index 1072269c..6a2f0d14 100644
+index 1072269..6a2f0d1 100644
 --- a/submodules/TelegramCore/Sources/Network/Network.swift
 +++ b/submodules/TelegramCore/Sources/Network/Network.swift
 @@ -657,8 +657,15 @@ func initializedNetwork(accountId: AccountRecordId, arguments: NetworkInitializa
@@ -2883,16 +3330,16 @@ index 1072269c..6a2f0d14 100644
                  rustDisabledReason = networkLivenessDisabledReason()
 diff --git a/submodules/TelegramCore/Sources/OfflineDemo/OfflineDemo.swift b/submodules/TelegramCore/Sources/OfflineDemo/OfflineDemo.swift
 new file mode 100644
-index 00000000..8d28f2d0
+index 0000000..91b8de3
 --- /dev/null
 +++ b/submodules/TelegramCore/Sources/OfflineDemo/OfflineDemo.swift
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,238 @@
 +import Foundation
 +import Postbox
 +import SwiftSignalKit
 +
 +/// An offline demo account, for recording a feature without a Telegram account: the app is launched with
-+/// `--folder-focus-demo` (simulator and debug use only). Its data lives in a separate folder that is wiped at every
++/// `--folder-focus-demo` (meant for the simulator; nothing else turns it on). Its data lives in a separate folder that is wiped at every
 +/// launch, the account is seeded locally with fictional people, groups and folders, and the network is pointed at
 +/// a closed local port, so nothing is ever sent to or received from Telegram's servers, and no server can sign the
 +/// account out. Incoming messages are scripted: `deliverIncoming` stores a message and hands it to the app as the state
@@ -3027,6 +3474,27 @@ index 00000000..8d28f2d0
 +            peers.append(contentsOf: seed.groups.map { self.group($0, creationDate: startTimestamp - 86400 * 200) })
 +            transaction.updatePeersInternal(peers, update: { _, updated in updated })
 +            transaction.replaceContactPeerIds(Set(seed.contacts))
++            // The row of frequent contacts in search. The server ranks them; here they are the contacts in the seed's order.
++            if let entry = CodableEntry(CachedRecentPeers(enabled: true, ids: seed.contacts)) {
++                transaction.putItemCacheEntry(id: cachedRecentPeersEntryId(), entry: entry)
++            }
++            // A private chat waits for the user's intro and status before showing its local history.
++            // These fictional contacts have no business intro or pending contact actions.
++            let people = Set(seed.people.map { $0.peerId })
++            transaction.updatePeerCachedData(peerIds: people, update: { _, data in
++                let user = (data as? CachedUserData) ?? CachedUserData()
++                return user.withUpdatedBusinessIntro(nil).withUpdatedPeerStatusSettings(PeerStatusSettings())
++            })
++
++            // The regular picker observes this cache. An offline account cannot fetch it from Telegram.
++            let zones = TimeZone.knownTimeZoneIdentifiers.compactMap { identifier -> TimeZoneList.Item? in
++                guard let zone = TimeZone(identifier: identifier), let city = identifier.split(separator: "/").last else {
++                    return nil
++                }
++                let title = String(city).replacingOccurrences(of: "_", with: " ")
++                return TimeZoneList.Item(id: identifier, title: title, utcOffset: Int32(zone.secondsFromGMT(for: seed.startDate)))
++            }
++            transaction.setPreferencesEntry(key: PreferencesKeys.timezoneList(), value: PreferencesEntry(TimeZoneList(items: zones, hashValue: 0)))
 +
 +            for chat in seed.chats {
 +                transaction.updatePeerChatListInclusion(chat.peerId, inclusion: .ifHasMessagesOrOneOf(groupId: .root, pinningIndex: nil, minTimestamp: nil))
@@ -3035,6 +3503,8 @@ index 00000000..8d28f2d0
 +                    storeMessages.append(StoreMessage(id: MessageId(peerId: chat.peerId, namespace: Namespaces.Message.Cloud, id: Int32(index + 1)), customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: startTimestamp - message.secondsAgo, flags: message.isIncoming ? [.Incoming] : [], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: message.isIncoming ? message.authorId : seed.me.peerId, text: message.text, attributes: [], media: []))
 +                }
 +                let _ = transaction.addMessages(storeMessages, location: .InOrder)
++                // This is the complete history. There is no server to fill missing ranges in a demo chat.
++                transaction.removeHole(peerId: chat.peerId, threadId: nil, namespace: Namespaces.Message.Cloud, space: .everywhere, range: 1 ... (Int32.max - 1))
 +                let maxId = Int32(chat.messages.count)
 +                transaction.resetIncomingReadStates([chat.peerId: [Namespaces.Message.Cloud: .idBased(maxIncomingReadId: max(0, maxId - chat.unreadCount), maxOutgoingReadId: maxId, maxKnownId: maxId, count: chat.unreadCount, markedUnread: false)]])
 +            }
@@ -3061,34 +3531,52 @@ index 00000000..8d28f2d0
 +        |> ignoreValues
 +    }
 +
-+    /// Stores a message from `authorId` in `chatId` as received now, and hands it to the app as a received message, with
-+    /// the chat's own notification decision (`messagesForNotification`).
-+    public static func deliverIncoming(account: Account, chatId: EnginePeer.Id, authorId: EnginePeer.Id, text: String, date: Date) -> Signal<Never, NoError> {
++    public struct IncomingMessage {
++        public let chatId: EnginePeer.Id
++        public let authorId: EnginePeer.Id
++        public let text: String
++        public let date: Date
++
++        public init(chatId: EnginePeer.Id, authorId: EnginePeer.Id, text: String, date: Date) {
++            self.chatId = chatId
++            self.authorId = authorId
++            self.text = text
++            self.date = date
++        }
++    }
++
++    /// Stores messages as received now and hands them to the app as received together, in this order, each with its
++    /// chat's own notification decision (`messagesForNotification`). As with received ones, those of muted chats are left
++    /// out.
++    public static func deliverIncoming(account: Account, messages: [IncomingMessage]) -> Signal<Never, NoError> {
 +        let pipe = self.notificationMessagesPipe
-+        return account.postbox.transaction { transaction -> ([Message], PeerGroupId, Bool, MessageHistoryThreadData?)? in
-+            let nextId = (transaction.getTopPeerMessageId(peerId: chatId, namespace: Namespaces.Message.Cloud)?.id ?? 0) + 1
-+            let id = MessageId(peerId: chatId, namespace: Namespaces.Message.Cloud, id: nextId)
-+            let _ = transaction.addMessages([StoreMessage(id: id, customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: Int32(date.timeIntervalSince1970), flags: [.Incoming], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: authorId, text: text, attributes: [], media: [])], location: .UpperHistoryBlock)
-+            let result = messagesForNotification(transaction: transaction, id: id, alwaysReturnMessage: false)
-+            if result.messages.isEmpty {
-+                return nil
++        return account.postbox.transaction { transaction -> [([Message], PeerGroupId, Bool, MessageHistoryThreadData?)] in
++            var ids: [MessageId] = []
++            for message in messages {
++                let nextId = (transaction.getTopPeerMessageId(peerId: message.chatId, namespace: Namespaces.Message.Cloud)?.id ?? 0) + 1
++                let id = MessageId(peerId: message.chatId, namespace: Namespaces.Message.Cloud, id: nextId)
++                let _ = transaction.addMessages([StoreMessage(id: id, customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: Int32(message.date.timeIntervalSince1970), flags: [.Incoming], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: message.authorId, text: message.text, attributes: [], media: [])], location: .UpperHistoryBlock)
++                ids.append(id)
 +            }
-+            return (result.messages, .root, result.notify, result.threadData)
++            return ids.compactMap { id in
++                let result = messagesForNotification(transaction: transaction, id: id, alwaysReturnMessage: false)
++                return result.messages.isEmpty ? nil : (result.messages, .root, result.notify, result.threadData)
++            }
 +        }
 +        |> deliverOnMainQueue
-+        |> mapToSignal { item -> Signal<Never, NoError> in
-+            if let item {
-+                pipe.putNext([item])
++        |> mapToSignal { messageList -> Signal<Never, NoError> in
++            if !messageList.isEmpty {
++                pipe.putNext(messageList)
 +            }
 +            return .complete()
 +        }
 +    }
 +}
 diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Messages/TelegramEngineMessages.swift b/submodules/TelegramCore/Sources/TelegramEngine/Messages/TelegramEngineMessages.swift
-index 7feca917..67ec3901 100644
+index 7feca91..3fa7678 100644
 --- a/submodules/TelegramCore/Sources/TelegramEngine/Messages/TelegramEngineMessages.swift
 +++ b/submodules/TelegramCore/Sources/TelegramEngine/Messages/TelegramEngineMessages.swift
-@@ -1263,6 +1263,13 @@ public extension TelegramEngine {
+@@ -1263,6 +1263,27 @@ public extension TelegramEngine {
              }
          }
          
@@ -3098,13 +3586,27 @@ index 7feca917..67ec3901 100644
 +                return _internal_countedUnreadChats(transaction: transaction, includeArchive: includeArchive)
 +            }
 +        }
-+        
++
++        /// Fires at once and whenever `countedUnreadChats` may give something else: the root's or the archive's total
++        /// changed, or the read state of one of `chatIds` did. Those are the chats counted last: a total can stay the same
++        /// while the chats behind it change (one is read as another gets as many messages), but not without one of them.
++        public func countedUnreadChatsChanges(chatIds: Set<EnginePeer.Id>) -> Signal<Void, NoError> {
++            var items: [UnreadMessageCountsItem] = [.total(nil), .totalInGroup(Namespaces.PeerGroup.archive)]
++            for chatId in chatIds {
++                items.append(.peer(id: chatId, handleThreads: true))
++            }
++            return self.account.postbox.combinedView(keys: [.unreadCounts(items: items)])
++            |> map { _ -> Void in
++                return Void()
++            }
++        }
++
          public func markAllChatsAsReadInteractively(items: [(groupId: EngineChatList.Group, filterPredicate: ChatListFilterPredicate?)]) -> Signal<Never, NoError> {
              let account = self.account
              return self.account.postbox.transaction { transaction -> Void in
 diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Peers/ChatListFilterPredicate.swift b/submodules/TelegramCore/Sources/TelegramEngine/Peers/ChatListFilterPredicate.swift
 new file mode 100644
-index 00000000..8a19f277
+index 0000000..15a2f4c
 --- /dev/null
 +++ b/submodules/TelegramCore/Sources/TelegramEngine/Peers/ChatListFilterPredicate.swift
 @@ -0,0 +1,141 @@
@@ -3114,17 +3616,17 @@ index 00000000..8a19f277
 +public func chatListFilterPredicate(filter: ChatListFilterData, accountPeerId: EnginePeer.Id) -> ChatListFilterPredicate {
 +    var includePeers = Set(filter.includePeers.peers)
 +    var excludePeers = Set(filter.excludePeers)
-+    
++
 +    if !filter.includePeers.pinnedPeers.isEmpty {
 +        includePeers.subtract(filter.includePeers.pinnedPeers)
 +        excludePeers.subtract(filter.includePeers.pinnedPeers)
 +    }
-+    
++
 +    var includeAdditionalPeerGroupIds: [PeerGroupId] = []
 +    if !filter.excludeArchived {
 +        includeAdditionalPeerGroupIds.append(Namespaces.PeerGroup.archive)
 +    }
-+    
++
 +    // A chat with an unread mention counts as unread, and a muted one as unmuted (the counter index's mention key).
 +    var messageCounterKind: MessageCounterKind?
 +    if filter.excludeRead || filter.excludeMuted {
@@ -3203,12 +3705,12 @@ index 00000000..8a19f277
 +public final class ChatListFolderMatcher {
 +    private let pinnedPeerIds: Set<EnginePeer.Id>
 +    private let predicate: ChatListFilterPredicate
-+    
++
 +    public init(data: ChatListFilterData, accountPeerId: EnginePeer.Id) {
 +        self.pinnedPeerIds = Set(data.includePeers.pinnedPeers)
 +        self.predicate = chatListFilterPredicate(filter: data, accountPeerId: accountPeerId)
 +    }
-+    
++
 +    /// Whether a chat belongs to the folder right now, evaluated with the same predicate the chat list uses.
 +    /// `isUnread` is assumed true (and no counter result is passed), so `excludeRead` does not drop the chat and
 +    /// `excludeMuted` is judged by `isMuted`.
@@ -3250,7 +3752,7 @@ index 00000000..8a19f277
 +    return (transaction.getTotalUnreadState(groupId: .root), chats)
 +}
 diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Peers/ChatListFiltering.swift b/submodules/TelegramCore/Sources/TelegramEngine/Peers/ChatListFiltering.swift
-index 5397b6a6..e03aa26a 100644
+index 5397b6a..e03aa26 100644
 --- a/submodules/TelegramCore/Sources/TelegramEngine/Peers/ChatListFiltering.swift
 +++ b/submodules/TelegramCore/Sources/TelegramEngine/Peers/ChatListFiltering.swift
 @@ -1271,7 +1271,7 @@ func _internal_currentChatListFilters(postbox: Postbox) -> Signal<[ChatListFilte
@@ -3263,7 +3765,7 @@ index 5397b6a6..e03aa26a 100644
      return settings.filters
  }
 diff --git a/submodules/TelegramUI/BUILD b/submodules/TelegramUI/BUILD
-index ed6f4402..bb25dd3e 100644
+index ed6f440..bb25dd3 100644
 --- a/submodules/TelegramUI/BUILD
 +++ b/submodules/TelegramUI/BUILD
 @@ -102,6 +102,7 @@ swift_library(
@@ -3275,7 +3777,7 @@ index ed6f4402..bb25dd3e 100644
          "//submodules/AudioFeatureExtraction",
          "//submodules/TelegramVoip:TelegramVoip",
 diff --git a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2PageData.swift b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2PageData.swift
-index f35a4c3e..788712fc 100644
+index f35a4c3..788712f 100644
 --- a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2PageData.swift
 +++ b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2PageData.swift
 @@ -348,14 +348,14 @@ final class ChatListV2PageData {
@@ -3304,7 +3806,7 @@ index f35a4c3e..788712fc 100644
                  entries.append(allThreadsEntry)
                  entries.sort()
 diff --git a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2Screen.swift b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2Screen.swift
-index 2166c081..5e11b5ec 100644
+index 2166c08..5e11b5e 100644
 --- a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2Screen.swift
 +++ b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2Screen.swift
 @@ -79,6 +79,11 @@ public final class ChatListV2Screen: ViewControllerComponentContainer, ChatListC
@@ -3349,34 +3851,32 @@ index 2166c081..5e11b5ec 100644
          self.storyPostingAvailabilityDisposable?.dispose()
          self.globalControlPanelsContextStateDisposable?.dispose()
 diff --git a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenFolderMenus.swift b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenFolderMenus.swift
-index 2047052c..78409dfc 100644
+index 2047052..3d664c2 100644
 --- a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenFolderMenus.swift
 +++ b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenFolderMenus.swift
-@@ -245,6 +245,22 @@ extension ChatListV2Screen {
+@@ -245,6 +245,20 @@ extension ChatListV2Screen {
                                              })))
                                          }
                                          
-+                                        // Folder Focus next to Mute All: "now" and "on a schedule" side by side. Not for a folder locked
-+                                        // without Premium.
-+                                        if !isDisabled {
-+                                            let folderTitle = title.text
-+                                            items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.FolderFocus_Title, icon: { theme in
-+                                                return generateTintedImage(image: UIImage(systemName: "moon", withConfiguration: UIImage.SymbolConfiguration(pointSize: 19.0, weight: .regular)), color: theme.contextMenu.primaryColor)
-+                                            }, action: { [weak self] c, _ in
-+                                                c?.dismiss(completion: { [weak self] in
-+                                                    guard let self else {
-+                                                        return
-+                                                    }
-+                                                    self.push(chatListFolderFocusScreen(context: self.context, folderId: filterId, folderTitle: folderTitle))
-+                                                })
-+                                            })))
-+                                        }
-+                                        
++                                        // Folder Focus next to Mute All: "now" and "on a schedule" side by side. As with Mute All, a folder locked
++                                        // without Premium has it too: its schedule goes on, so there has to be a way to turn it off.
++                                        let folderTitle = title.text
++                                        items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.FolderFocus_Title, icon: { theme in
++                                            return generateTintedImage(image: UIImage(systemName: "moon", withConfiguration: UIImage.SymbolConfiguration(pointSize: 19.0, weight: .regular)), color: theme.contextMenu.primaryColor)
++                                        }, action: { [weak self] c, _ in
++                                            c?.dismiss(completion: { [weak self] in
++                                                guard let self else {
++                                                    return
++                                                }
++                                                self.push(chatListFolderFocusScreen(context: self.context, folderId: filterId, folderTitle: folderTitle))
++                                            })
++                                        })))
++
                                          if !isDisabled && unread.value > 0 && !data.excludeRead && !self.isUnreadOnly {
                                              items.append(self.showUnreadContextMenuItem(id: filterEntry.id))
                                          }
 diff --git a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenFolders.swift b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenFolders.swift
-index 6f76a9ca..0ef5e7e2 100644
+index 6f76a9c..0ef5e7e 100644
 --- a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenFolders.swift
 +++ b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenFolders.swift
 @@ -17,6 +17,7 @@ import ChatListHeaderNoticeComponent
@@ -3444,7 +3944,7 @@ index 6f76a9ca..0ef5e7e2 100644
              panels.insert(HeaderPanelContainerComponent.Panel(
                  key: "unreadOnly",
 diff --git a/submodules/TelegramUI/Components/HorizontalTabsComponent/Sources/HorizontalTabsComponent.swift b/submodules/TelegramUI/Components/HorizontalTabsComponent/Sources/HorizontalTabsComponent.swift
-index befddbbd..d04fb422 100644
+index befddbb..8df204d 100644
 --- a/submodules/TelegramUI/Components/HorizontalTabsComponent/Sources/HorizontalTabsComponent.swift
 +++ b/submodules/TelegramUI/Components/HorizontalTabsComponent/Sources/HorizontalTabsComponent.swift
 @@ -215,10 +215,13 @@ public final class HorizontalTabsComponent: Component {
@@ -3502,13 +4002,58 @@ index befddbbd..d04fb422 100644
 +                    quietIcon?.removeFromSuperview()
 +                })
 +            }
-+            
++
 +            if let badgeData = component.tab.badge, !badgeData.isQuiet || !badgeData.title.isEmpty, component.tab.deleteAction == nil {
                  let badge: ComponentView<Empty>
                  var badgeTransition = transition
                  if let current = self.badge {
+diff --git a/submodules/TelegramUI/Components/Settings/TimezoneSelectionScreen/Sources/TimezoneSelectionScreen.swift b/submodules/TelegramUI/Components/Settings/TimezoneSelectionScreen/Sources/TimezoneSelectionScreen.swift
+index bbd7762..dfd12a6 100644
+--- a/submodules/TelegramUI/Components/Settings/TimezoneSelectionScreen/Sources/TimezoneSelectionScreen.swift
++++ b/submodules/TelegramUI/Components/Settings/TimezoneSelectionScreen/Sources/TimezoneSelectionScreen.swift
+@@ -138,8 +138,9 @@ public class TimezoneSelectionScreen: ViewController {
+             if let scrollToTop = self.scrollToTop {
+                 scrollToTop()
+             }
+-            if let searchContentNode = self.searchContentNode {
+-                self.controllerNode.activateSearch(placeholderNode: searchContentNode.placeholderNode)
++            guard let searchContentNode = self.searchContentNode,
++                  self.controllerNode.activateSearch(placeholderNode: searchContentNode.placeholderNode) else {
++                return
+             }
+             self.setDisplayNavigationBar(false, transition: .animated(duration: 0.5, curve: .spring))
+         }
+diff --git a/submodules/TelegramUI/Components/Settings/TimezoneSelectionScreen/Sources/TimezoneSelectionScreenNode.swift b/submodules/TelegramUI/Components/Settings/TimezoneSelectionScreen/Sources/TimezoneSelectionScreenNode.swift
+index 8ae722c..cf4cd0c 100644
+--- a/submodules/TelegramUI/Components/Settings/TimezoneSelectionScreen/Sources/TimezoneSelectionScreenNode.swift
++++ b/submodules/TelegramUI/Components/Settings/TimezoneSelectionScreen/Sources/TimezoneSelectionScreenNode.swift
+@@ -512,12 +512,10 @@ final class TimezoneSelectionScreenNode: ViewControllerTracingNode {
+         }
+     }
+     
+-    func activateSearch(placeholderNode: SearchBarPlaceholderNode) {
+-        guard let (containerLayout, navigationBarHeight) = self.containerLayout, self.searchDisplayController == nil else {
+-            return
+-        }
+-        guard let timeZoneList = self.timeZoneList else {
+-            return
++    func activateSearch(placeholderNode: SearchBarPlaceholderNode) -> Bool {
++        guard let (containerLayout, navigationBarHeight) = self.containerLayout, self.searchDisplayController == nil,
++              let timeZoneList = self.timeZoneList, !timeZoneList.items.isEmpty else {
++            return false
+         }
+         
+         self.searchDisplayController = SearchDisplayController(presentationData: self.presentationData, contentNode: TimezoneListSearchContainerNode(context: self.context, timeZoneList: timeZoneList, action: self.action), inline: true, cancel: { [weak self] in
+@@ -534,6 +532,7 @@ final class TimezoneSelectionScreenNode: ViewControllerTracingNode {
+                 }
+             }
+         }, placeholder: placeholderNode)
++        return true
+     }
+     
+     func deactivateSearch(placeholderNode: SearchBarPlaceholderNode) {
 diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
-index 6444271d..3f46b81f 100644
+index 6444271..1f9a99c 100644
 --- a/submodules/TelegramUI/Sources/AppDelegate.swift
 +++ b/submodules/TelegramUI/Sources/AppDelegate.swift
 @@ -710,14 +710,19 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
@@ -3552,15 +4097,15 @@ index 6444271d..3f46b81f 100644
 +                    if OfflineDemo.isEnabled {
 +                        FolderFocusDemoController.start(context: context.context)
 +                    }
-+                    
++
                      #if DEBUG
                      if firstTime {
                          self.runCommentsCacheResetLaunchArguments(context: context.context)
 diff --git a/submodules/TelegramUI/Sources/ApplicationContext.swift b/submodules/TelegramUI/Sources/ApplicationContext.swift
-index 36e9aaa0..40e71b3c 100644
+index 36e9aaa..435db81 100644
 --- a/submodules/TelegramUI/Sources/ApplicationContext.swift
 +++ b/submodules/TelegramUI/Sources/ApplicationContext.swift
-@@ -98,6 +98,45 @@ final class UnauthorizedApplicationContext {
+@@ -98,6 +98,18 @@ final class UnauthorizedApplicationContext {
      }
  }
  
@@ -3576,37 +4121,10 @@ index 36e9aaa0..40e71b3c 100644
 +    }
 +}
 +
-+/// Folder Focus for the in-app banner and sound. Nothing is read unless a folder is in its quiet hours, and then only
-+/// the contact status, and only if a quiet folder selects chats by it.
-+private func folderFocusInAppIsQuiet(state: FolderFocusRuntimeState?, peer: EnginePeer?, groupId: EngineChatList.Group, notify: Bool, accountPeerId: EnginePeer.Id, engine: TelegramEngine) -> Signal<Bool, NoError> {
-+    guard let state, let peer else {
-+        return .single(false)
-+    }
-+    let now = FolderFocusTime.now()
-+    if FolderFocusAdapter.quietFolderIds(settings: state.settings, now: now).isEmpty {
-+        return .single(false)
-+    }
-+    let decide: (Bool) -> Bool = { isContact in
-+        return FolderFocusAdapter.isQuiet(
-+            settings: state.settings,
-+            filters: state.filters,
-+            context: FolderFocusPeerContext(peer: peer, isContact: isContact, isArchived: groupId == .archive, manualMuted: !notify),
-+            accountPeerId: accountPeerId,
-+            now: now
-+        )
-+    }
-+    if !FolderFocusAdapter.needsContactStatus(settings: state.settings, filters: state.filters, now: now) {
-+        return .single(decide(false))
-+    }
-+    // A secret chat's contact status is its user's, as in the chat list.
-+    return engine.data.get(TelegramEngine.EngineData.Item.Peer.IsContact(id: peer.associatedPeerId ?? peer.id))
-+    |> map(decide)
-+}
-+
  final class AuthorizedApplicationContext {
      let sharedApplicationContext: SharedApplicationContext
      let mainWindow: Window1
-@@ -116,6 +155,8 @@ final class AuthorizedApplicationContext {
+@@ -116,6 +128,8 @@ final class AuthorizedApplicationContext {
      private let loggedOutDisposable = MetaDisposable()
      private let inAppNotificationSettingsDisposable = MetaDisposable()
      private let notificationMessagesDisposable = MetaDisposable()
@@ -3615,7 +4133,7 @@ index 36e9aaa0..40e71b3c 100644
      private let termsOfServiceUpdatesDisposable = MetaDisposable()
      private let termsOfServiceProceedToBotDisposable = MetaDisposable()
      private let watchNavigateToMessageDisposable = MetaDisposable()
-@@ -300,7 +341,18 @@ final class AuthorizedApplicationContext {
+@@ -300,8 +314,26 @@ final class AuthorizedApplicationContext {
          }))
  
          let engine = context.engine
@@ -3633,52 +4151,46 @@ index 36e9aaa0..40e71b3c 100644
 +        let receivedNotificationMessages = OfflineDemo.isEnabled ? offlineDemoMerged(context.account.stateManager.notificationMessages, OfflineDemo.notificationMessages) : context.account.stateManager.notificationMessages
 +        self.notificationMessagesDisposable.set((receivedNotificationMessages
          |> mapToSignal { messageList in
++            // Folder Focus: nil while no folder is quiet, and then nothing more is read than without it.
++            let focusRule = folderFocusState.with({ $0 }).flatMap { state in
++                return FolderFocusQuietRule(settings: state.settings, filters: state.filters, accountPeerId: context.account.peerId, now: FolderFocusTime.now())
++            }
++            let focusPeers = focusRule == nil ? [] : messageList.compactMap { item in
++                return item.0.first.flatMap { message in message.peers[message.id.peerId] }.flatMap(EnginePeer.init)
++            }
              return engine.data.get(EngineDataMap(
                  messageList.compactMap { item -> TelegramEngine.EngineData.Item.Messages.ChatListIndex? in
-@@ -324,7 +376,23 @@ final class AuthorizedApplicationContext {
+                     if let message = item.0.first {
+@@ -310,9 +342,13 @@ final class AuthorizedApplicationContext {
+                         return nil
+                     }
                  }
++            ), EngineDataMap(
++                focusPeers.map { TelegramEngine.EngineData.Item.Messages.ChatListGroup(id: $0.id) }
++            ), EngineDataMap(
++                focusPeers.map { TelegramEngine.EngineData.Item.Peer.IsContact(id: FolderFocusAdapter.contactId(peer: $0)) }
+             ))
+-            |> map { chatListIndexMap in
+-                return messageList.filter { item in
++            |> map { chatListIndexMap, focusGroups, focusContacts in
++                let messageList = messageList.filter { item in
+                     guard let message = item.0.first else {
+                         return false
+                     }
+@@ -322,6 +358,12 @@ final class AuthorizedApplicationContext {
+                         return false
+                     }
+                 }
++                guard let focusRule else {
++                    return messageList
++                }
++                return focusRule.audible(messageList, peer: { item in
++                    return item.0.first.flatMap { message in message.peers[message.id.peerId] }.flatMap(EnginePeer.init)
++                }, groups: focusGroups, contacts: focusContacts)
              }
          }
--        |> deliverOn(Queue.mainQueue())).start(next: { [weak self] messageList in
-+        |> mapToSignal { messageList in
-+            // Folder Focus: a chat that is quiet right now gets no in-app banner and no sound, as a muted one. Only the
-+            // last message decides, as below.
-+            let last = messageList.last
-+            return folderFocusInAppIsQuiet(
-+                state: folderFocusState.with({ $0 }),
-+                peer: last?.0.first.flatMap { message in message.peers[message.id.peerId] }.flatMap(EnginePeer.init),
-+                groupId: last.flatMap { EngineChatList.Group($0.1) } ?? .root,
-+                notify: last?.2 ?? true,
-+                accountPeerId: context.account.peerId,
-+                engine: engine
-+            )
-+            |> map { isFocusQuiet in
-+                return (messageList, isFocusQuiet)
-+            }
-+        }
-+        |> deliverOn(Queue.mainQueue())).start(next: { [weak self] messageList, isFocusQuiet in
-             if messageList.isEmpty {
-                 return
-             }
-@@ -350,7 +418,7 @@ final class AuthorizedApplicationContext {
-                         }
-                     }
-                     
--                    if !notify {
-+                    if !notify || isFocusQuiet {
-                         chatIsVisible = true
-                     }
-                     
-@@ -389,7 +457,7 @@ final class AuthorizedApplicationContext {
-                                     return false
-                                 }
-                             })
--                            if !isMuted {
-+                            if !isMuted && !isFocusQuiet {
-                                 if firstMessage.id.peerId == context.account.peerId, !firstMessage.flags.contains(.WasScheduled) {
-                                 } else {
-                                     if inAppNotificationSettings.playSounds {
-@@ -864,6 +932,8 @@ final class AuthorizedApplicationContext {
+         |> deliverOn(Queue.mainQueue())).start(next: { [weak self] messageList in
+@@ -864,6 +906,8 @@ final class AuthorizedApplicationContext {
          self.loggedOutDisposable.dispose()
          self.inAppNotificationSettingsDisposable.dispose()
          self.notificationMessagesDisposable.dispose()
@@ -3688,64 +4200,71 @@ index 36e9aaa0..40e71b3c 100644
          self.passcodeLockDisposable.dispose()
          self.passcodeStatusDisposable.dispose()
 diff --git a/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift b/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
-index bacb57f8..1ec2a9b5 100644
+index bacb57f..4f6f297 100644
 --- a/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
 +++ b/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
-@@ -5063,22 +5063,23 @@ extension ChatControllerImpl {
+@@ -5063,22 +5063,16 @@ extension ChatControllerImpl {
                      self.chatUnreadCountDisposable?.dispose()
                      // A chat opened from News returns to the feed: there are no unread chats behind Back.
                      if self.showsUnreadChatsBackBadge {
 -                        self.chatUnreadCountDisposable = (self.context.engine.data.subscribe(
-+                        self.chatUnreadCountDisposable = (combineLatest(self.context.engine.data.subscribe(
-                             TelegramEngine.EngineData.Item.Messages.PeerUnreadCount(id: peerId),
+-                            TelegramEngine.EngineData.Item.Messages.PeerUnreadCount(id: peerId),
 -                            TelegramEngine.EngineData.Item.Messages.TotalReadCounters(),
-                             TelegramEngine.EngineData.Item.Peer.NotificationSettings(id: peerId)
+-                            TelegramEngine.EngineData.Item.Peer.NotificationSettings(id: peerId)
 -                        )
 -                        |> deliverOnMainQueue).startStrict(next: { [weak self] peerUnreadCount, totalReadCounters, notificationSettings in
-+                        ), folderFocusUnread(engine: self.context.engine))
-+                        |> deliverOnMainQueue).startStrict(next: { [weak self] peerData, unread in
++                        self.chatUnreadCountDisposable = (folderFocusUnreadWithChat(engine: self.context.engine, peerId: peerId)
++                        |> deliverOnMainQueue).startStrict(next: { [weak self] totalUnreadState, unreadCount in
                              guard let strongSelf = self else {
                                  return
                              }
-+                            let (peerUnreadCount, notificationSettings) = peerData
-                             let unreadCount: Int32 = Int32(peerUnreadCount)
-                             
+-                            let unreadCount: Int32 = Int32(peerUnreadCount)
+-                            
                              let inAppSettings = strongSelf.context.sharedContext.currentInAppNotificationSettings.with { $0 }
 -                            let totalChatCount: Int32 = renderedTotalUnreadCount(inAppSettings: inAppSettings, totalUnreadState: totalReadCounters._asCounters()).0
-+                            let totalChatCount: Int32 = renderedTotalUnreadCount(inAppSettings: inAppSettings, totalUnreadState: unread.total).0
++                            let totalChatCount: Int32 = renderedTotalUnreadCount(inAppSettings: inAppSettings, totalUnreadState: totalUnreadState).0
                              
                              var globalRemainingUnreadChatCount = totalChatCount
 -                            if !notificationSettings._asNotificationSettings().isRemovedFromTotalUnreadCount(default: false) && unreadCount > 0 {
-+                            // A chat that is quiet now (Folder Focus) is not in the total to begin with.
-+                            if !unread.quietPeerIds.contains(peerId) && !notificationSettings._asNotificationSettings().isRemovedFromTotalUnreadCount(default: false) && unreadCount > 0 {
++                            if unreadCount > 0 {
                                  if case .messages = inAppSettings.totalUnreadCountDisplayCategory {
                                      globalRemainingUnreadChatCount -= unreadCount
                                  } else {
 diff --git a/submodules/TelegramUI/Sources/ChatControllerContentData.swift b/submodules/TelegramUI/Sources/ChatControllerContentData.swift
-index bbfbf59c..eb58f633 100644
+index bbfbf59..41381c4 100644
 --- a/submodules/TelegramUI/Sources/ChatControllerContentData.swift
 +++ b/submodules/TelegramUI/Sources/ChatControllerContentData.swift
-@@ -2060,10 +2060,12 @@ extension ChatControllerImpl {
+@@ -2060,12 +2060,21 @@ extension ChatControllerImpl {
                      if case let .peer(peerId) = chatLocation, let peerReadStateData = readStateData[peerId], let notificationSettings = peerReadStateData.notificationSettings {
                          
                          let inAppSettings = context.sharedContext.currentInAppNotificationSettings.with { $0 }
 -                        let (count, _) = renderedTotalUnreadCount(inAppSettings: inAppSettings, totalUnreadState: peerReadStateData.totalState ?? ChatListTotalUnreadState(absoluteCounters: [:], filteredCounters: [:]))
-+                        // While a folder is quiet (Folder Focus), its chats are not in the total.
++                        // While a folder is quiet (Folder Focus), its chats are not in the total. The total and this chat's
++                        // share of it are then both taken from the same read.
 +                        let focusUnread = folderFocusCurrentUnread(engine: context.engine)
++                        let unreadCount: Int32
++                        if let focusUnread {
++                            unreadCount = focusUnread.audibleMessageCounts[peerId] ?? 0
++                        } else {
++                            unreadCount = notificationSettings.isRemovedFromTotalUnreadCount(default: false) ? 0 : peerReadStateData.unreadCount
++                        }
 +                        let (count, _) = renderedTotalUnreadCount(inAppSettings: inAppSettings, totalUnreadState: focusUnread?.total ?? peerReadStateData.totalState ?? ChatListTotalUnreadState(absoluteCounters: [:], filteredCounters: [:]))
                          
                          var globalRemainingUnreadChatCount = count
 -                        if !notificationSettings.isRemovedFromTotalUnreadCount(default: false) && peerReadStateData.unreadCount > 0 {
-+                        if focusUnread?.quietPeerIds.contains(peerId) != true && !notificationSettings.isRemovedFromTotalUnreadCount(default: false) && peerReadStateData.unreadCount > 0 {
++                        if unreadCount > 0 {
                              if case .messages = inAppSettings.totalUnreadCountDisplayCategory {
-                                 globalRemainingUnreadChatCount -= peerReadStateData.unreadCount
+-                                globalRemainingUnreadChatCount -= peerReadStateData.unreadCount
++                                globalRemainingUnreadChatCount -= unreadCount
                              } else {
+                                 globalRemainingUnreadChatCount -= 1
+                             }
 diff --git a/submodules/TelegramUI/Sources/FolderFocusDemo.swift b/submodules/TelegramUI/Sources/FolderFocusDemo.swift
 new file mode 100644
-index 00000000..2e04fdfd
+index 0000000..42b2f7b
 --- /dev/null
 +++ b/submodules/TelegramUI/Sources/FolderFocusDemo.swift
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,267 @@
 +import Foundation
 +import UIKit
 +import UserNotifications
@@ -3766,6 +4285,7 @@ index 00000000..2e04fdfd
 +//   xcrun simctl spawn <device> notifyutil -p ffdemo.msg.max        a private message from Max (Work folder)
 +//   xcrun simctl spawn <device> notifyutil -p ffdemo.msg.anna       a private message from Anna (Work folder)
 +//   xcrun simctl spawn <device> notifyutil -p ffdemo.msg.mom        a private message from Mom (Personal folder)
++//   xcrun simctl spawn <device> notifyutil -p ffdemo.msg.batch      Mom, then the "Design Team" group, received together
 +//   xcrun simctl spawn <device> notifyutil -p ffdemo.icon.badge     asks for permission to show the app icon badge
 +//
 +// Every name and message is made up; no avatar is a photo.
@@ -3859,7 +4379,8 @@ index 00000000..2e04fdfd
 +            OfflineDemo.SeedFolder(id: P.workFolderId, title: "Work", peerIds: [P.designTeam.peerId, P.productSync.peerId, P.releaseNotes.peerId, P.anna.peerId, P.max.peerId]),
 +            OfflineDemo.SeedFolder(id: P.personalFolderId, title: "Personal", peerIds: [P.mom.peerId, P.family.peerId, P.lena.peerId])
 +        ],
-+        startDate: folderFocusDemoFriday(hour: 19, minute: 30, second: 0)
++        // Original messages must predate even the earliest scripted clock position.
++        startDate: folderFocusDemoFriday(hour: 18, minute: 59, second: 52)
 +    )
 +}
 +
@@ -3871,8 +4392,9 @@ index 00000000..2e04fdfd
 +    private var overlayWindow: UIWindow?
 +    private let label = UILabel()
 +    private var timer: Foundation.Timer?
++    private var lastDelivery: Date?
 +
-+    private static let events = ["ffdemo.clock.start", "ffdemo.clock.before", "ffdemo.msg.group", "ffdemo.msg.max", "ffdemo.msg.anna", "ffdemo.msg.mom", "ffdemo.icon.badge"]
++    private static let events = ["ffdemo.clock.start", "ffdemo.clock.before", "ffdemo.msg.group", "ffdemo.msg.max", "ffdemo.msg.anna", "ffdemo.msg.mom", "ffdemo.msg.batch", "ffdemo.icon.badge"]
 +
 +    static func start(context: AccountContext) {
 +        if self.current != nil {
@@ -3982,6 +4504,11 @@ index 00000000..2e04fdfd
 +            self.deliver(chatId: P.anna.peerId, authorId: P.anna.peerId, text: "Urgent: the client moved the demo to 9:00 tomorrow")
 +        case "ffdemo.msg.mom":
 +            self.deliver(chatId: P.mom.peerId, authorId: P.mom.peerId, text: "Dinner at 8?")
++        case "ffdemo.msg.batch":
++            self.deliver([
++                (chatId: P.mom.peerId, authorId: P.mom.peerId, text: "Can you pick up some bread?"),
++                (chatId: P.designTeam.peerId, authorId: P.max.peerId, text: "And the icons, too")
++            ])
 +        case "ffdemo.icon.badge":
 +            UNUserNotificationCenter.current().requestAuthorization(options: [.badge], completionHandler: { _, _ in })
 +        default:
@@ -3990,11 +4517,23 @@ index 00000000..2e04fdfd
 +    }
 +
 +    private func deliver(chatId: EnginePeer.Id, authorId: EnginePeer.Id, text: String) {
-+        let _ = OfflineDemo.deliverIncoming(account: self.context.account, chatId: chatId, authorId: authorId, text: text, date: FolderFocusTime.now()).startStandalone()
++        self.deliver([(chatId: chatId, authorId: authorId, text: text)])
++    }
++
++    /// Several messages are received together, in this order.
++    private func deliver(_ messages: [(chatId: EnginePeer.Id, authorId: EnginePeer.Id, text: String)]) {
++        let incoming = messages.map { message -> OfflineDemo.IncomingMessage in
++            // Keep ordering across different chats when rehearsing the same transition repeatedly.
++            let now = FolderFocusTime.now()
++            let date = max(now, self.lastDelivery?.addingTimeInterval(1.0) ?? now)
++            self.lastDelivery = date
++            return OfflineDemo.IncomingMessage(chatId: message.chatId, authorId: message.authorId, text: message.text, date: date)
++        }
++        let _ = OfflineDemo.deliverIncoming(account: self.context.account, messages: incoming).startStandalone()
 +    }
 +}
 diff --git a/submodules/TelegramUIPreferences/BUILD b/submodules/TelegramUIPreferences/BUILD
-index a68d0316..11a4c999 100644
+index a68d031..11a4c99 100644
 --- a/submodules/TelegramUIPreferences/BUILD
 +++ b/submodules/TelegramUIPreferences/BUILD
 @@ -10,6 +10,7 @@ swift_library(
@@ -4007,10 +4546,10 @@ index a68d0316..11a4c999 100644
      ],
 diff --git a/submodules/TelegramUIPreferences/Sources/FolderFocusAdapter.swift b/submodules/TelegramUIPreferences/Sources/FolderFocusAdapter.swift
 new file mode 100644
-index 00000000..cef9d72e
+index 0000000..e6c3376
 --- /dev/null
 +++ b/submodules/TelegramUIPreferences/Sources/FolderFocusAdapter.swift
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,194 @@
 +import Foundation
 +import TelegramCore
 +import FolderFocus
@@ -4042,9 +4581,10 @@ index 00000000..cef9d72e
 +        return (peer.associatedPeerId ?? peer.id).toInt64()
 +    }
 +
-+    /// Decides one chat (`FolderFocusQuietRule.isQuiet`).
-+    public static func isQuiet(settings: FolderFocusSettings, filters: [ChatListFilter], context: FolderFocusPeerContext, accountPeerId: EnginePeer.Id, now: Date) -> Bool {
-+        return FolderFocusQuietRule(settings: settings, filters: filters, accountPeerId: accountPeerId, now: now)?.isQuiet(context: context) ?? false
++    /// The id whose contact status counts for a chat: a secret chat is a contact's chat if the person on the other end is
++    /// a contact, as in the chat list.
++    public static func contactId(peer: EnginePeer) -> EnginePeer.Id {
++        return peer.associatedPeerId ?? peer.id
 +    }
 +
 +    /// Folders whose quiet hours are on right now (not lifted by "Unmute for 1 Hour").
@@ -4059,20 +4599,6 @@ index 00000000..cef9d72e
 +            }
 +        }
 +        return result
-+    }
-+
-+    /// Whether deciding a chat needs to know if its peer is a contact: only folders that are quiet now and select chats
-+    /// by the contacts / non-contacts types do.
-+    public static func needsContactStatus(settings: FolderFocusSettings, filters: [ChatListFilter], now: Date) -> Bool {
-+        let quiet = self.quietFolderIds(settings: settings, now: now)
-+        for filter in filters {
-+            if case let .filter(id, _, _, data) = filter, quiet.contains(id) {
-+                if data.categories.contains(.contacts) || data.categories.contains(.nonContacts) {
-+                    return true
-+                }
-+            }
-+        }
-+        return false
 +    }
 +}
 +
@@ -4120,9 +4646,10 @@ index 00000000..cef9d72e
 +        return lhs.quietFolderIds == rhs.quietFolderIds && lhs.folders == rhs.folders && lhs.alwaysAllowPeerIds == rhs.alwaysAllowPeerIds && lhs.accountPeerId == rhs.accountPeerId
 +    }
 +
-+    /// Whether some folder lists archived chats: only then do the counts have to look into the Archive.
++    /// Whether some folder can list archived chats: only then do the counts have to look into the Archive. A chat pinned
++    /// in a folder is listed there even if the folder excludes archived chats.
 +    var includesArchivedChats: Bool {
-+        return self.folders.contains(where: { !$0.data.excludeArchived })
++        return self.folders.contains(where: { !$0.data.excludeArchived || !$0.data.includePeers.pinnedPeers.isEmpty })
 +    }
 +
 +    /// True when Folder Focus makes this chat quiet right now: it is in a folder whose quiet hours are on, and it is not
@@ -4137,9 +4664,30 @@ index 00000000..cef9d72e
 +        })
 +    }
 +
++    /// Messages that arrived together, without those of chats that are quiet now. The app announces such a batch by its
++    /// last message only, and Telegram leaves the messages of muted chats out of it beforehand. Quiet ones have to go the
++    /// same way: a quiet message that came last would otherwise silence the ones before it.
++    ///
++    /// `groups` and `contacts` are read for the chats of the batch, the latter by `FolderFocusAdapter.contactId`. A message
++    /// without a known chat is kept.
++    public func audible<Item>(_ items: [Item], peer: (Item) -> EnginePeer?, groups: [EnginePeer.Id: EngineChatList.Group?], contacts: [EnginePeer.Id: Bool]) -> [Item] {
++        return items.filter { item in
++            guard let peer = peer(item) else {
++                return true
++            }
++            return !self.isQuiet(context: FolderFocusPeerContext(
++                peer: peer,
++                isContact: contacts[FolderFocusAdapter.contactId(peer: peer)] ?? false,
++                isArchived: (groups[peer.id] ?? nil) == .archive,
++                manualMuted: false
++            ))
++        }
++    }
++
 +    /// The unread counts without the quiet chats. `total` and `chats` must come from the same read.
 +    public func unread(total: EngineChatListTotalUnreadState, chats: [EngineCountedUnreadChat]) -> FolderFocusUnreadState {
 +        var quietPeerIds = Set<EnginePeer.Id>()
++        var audibleMessageCounts: [EnginePeer.Id: Int32] = [:]
 +        var focusChats: [FolderFocusUnreadChat] = []
 +        var rootFocusChats: [FolderFocusUnreadChat] = []
 +        for chat in chats {
@@ -4157,6 +4705,9 @@ index 00000000..cef9d72e
 +            focusChats.append(focusChat)
 +            if !chat.isArchived {
 +                rootFocusChats.append(focusChat)
++                if !isQuiet {
++                    audibleMessageCounts[chat.peer.id] = chat.messageCount
++                }
 +            }
 +        }
 +
@@ -4170,7 +4721,7 @@ index 00000000..cef9d72e
 +            remainingTotal.filteredCounters[tags]?.messageCount = value.messageCount
 +            remainingTotal.filteredCounters[tags]?.chatCount = value.chatCount
 +        }
-+        return FolderFocusUnreadState(total: remainingTotal, quietPeerIds: quietPeerIds, audibleChatCounts: FolderFocusUnread.audibleChatCounts(chats: focusChats))
++        return FolderFocusUnreadState(total: remainingTotal, quietPeerIds: quietPeerIds, audibleMessageCounts: audibleMessageCounts, audibleChatCounts: FolderFocusUnread.audibleChatCounts(chats: focusChats))
 +    }
 +}
 +
@@ -4180,23 +4731,27 @@ index 00000000..cef9d72e
 +    public var total: EngineChatListTotalUnreadState
 +    /// The unread chats that were taken out of the total.
 +    public var quietPeerIds: Set<EnginePeer.Id>
++    /// The unread chats that `total` counts, each with its unread messages. Empty while no folder is quiet.
++    public var audibleMessageCounts: [EnginePeer.Id: Int32]
 +    /// For each folder, how many unread chats still ask for attention (neither muted nor quiet); folders without any are
 +    /// absent. Nil while no folder is quiet: the folders' own counts are then right as they are.
 +    public var audibleChatCounts: [Int32: Int]?
 +
-+    init(total: EngineChatListTotalUnreadState, quietPeerIds: Set<EnginePeer.Id>, audibleChatCounts: [Int32: Int]?) {
++    init(total: EngineChatListTotalUnreadState, quietPeerIds: Set<EnginePeer.Id>, audibleMessageCounts: [EnginePeer.Id: Int32], audibleChatCounts: [Int32: Int]?) {
 +        self.total = total
 +        self.quietPeerIds = quietPeerIds
++        self.audibleMessageCounts = audibleMessageCounts
 +        self.audibleChatCounts = audibleChatCounts
 +    }
 +}
 diff --git a/submodules/TelegramUIPreferences/Sources/FolderFocusSettings.swift b/submodules/TelegramUIPreferences/Sources/FolderFocusSettings.swift
 new file mode 100644
-index 00000000..fe4c0306
+index 0000000..9c4a00c
 --- /dev/null
 +++ b/submodules/TelegramUIPreferences/Sources/FolderFocusSettings.swift
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,340 @@
 +import Foundation
++import UIKit
 +import SwiftSignalKit
 +import TelegramCore
 +import FolderFocus
@@ -4383,11 +4938,12 @@ index 00000000..fe4c0306
 +        self.offsetUpdates.putNext(Void())
 +    }
 +
-+    /// Fires when the clock jumps: the system clock or time zone was changed, or the demo moved its clock.
++    /// Fires when the time has to be read again: the system clock or time zone was changed, the app comes back to the
++    /// foreground (no timer runs while it is suspended), or the demo moved its clock.
 +    static func jumps() -> Signal<Void, NoError> {
 +        return Signal { subscriber in
 +            let center = NotificationCenter.default
-+            let observers = [Notification.Name.NSSystemClockDidChange, Notification.Name.NSSystemTimeZoneDidChange].map { name in
++            let observers = [Notification.Name.NSSystemClockDidChange, Notification.Name.NSSystemTimeZoneDidChange, UIApplication.willEnterForegroundNotification].map { name in
 +                return center.addObserver(forName: name, object: nil, queue: nil, using: { _ in
 +                    subscriber.putNext(Void())
 +                })
@@ -4408,7 +4964,10 @@ index 00000000..fe4c0306
 +/// The earliest moment after `now` at which any enabled config can change its mode (a schedule edge or the end of an
 +/// override), capped at the next midnight of the device calendar as a safety tick.
 +private func folderFocusNextTick(settings: FolderFocusSettings, now: Date) -> Date {
-+    var next = Calendar.current.startOfDay(for: now).addingTimeInterval(24.0 * 60.0 * 60.0 + 1.0)
++    // Counted in calendar days: a day on which the clocks change is not 24 hours long.
++    let startOfDay = Calendar.current.startOfDay(for: now)
++    let nextDay = Calendar.current.date(byAdding: .day, value: 1, to: startOfDay) ?? startOfDay.addingTimeInterval(24.0 * 60.0 * 60.0)
++    var next = max(nextDay, now).addingTimeInterval(1.0)
 +    for config in settings.items where config.enabled {
 +        if let transition = FolderFocusEngine.nextTransition(config: config, after: now), transition < next {
 +            next = transition
@@ -4417,14 +4976,29 @@ index 00000000..fe4c0306
 +    return next
 +}
 +
++/// Completes once the wall clock has moved on by `interval`, time asleep included. `delay` and `Timer` count only the time
++/// the device is awake: with them, a phone locked at 18:00 and unlocked at 19:30 would still show working hours.
++private func folderFocusWait(_ interval: Double) -> Signal<Date, NoError> {
++    return Signal { subscriber in
++        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
++        timer.schedule(wallDeadline: .now() + interval)
++        timer.setEventHandler {
++            subscriber.putCompletion()
++        }
++        timer.resume()
++        return ActionDisposable {
++            timer.cancel()
++        }
++    }
++}
++
 +private func folderFocusTicks(settings: FolderFocusSettings) -> Signal<Date, NoError> {
 +    return deferred { () -> Signal<Date, NoError> in
 +        let now = FolderFocusTime.now()
 +        // A fraction of a second past the edge, so that the evaluation is on the new side of it; at least one second
 +        // between ticks.
 +        let wait = max(1.0, folderFocusNextTick(settings: settings, now: now).timeIntervalSince(now) + 0.25)
-+        let later: Signal<Date, NoError> = complete(Date.self, NoError.self)
-+        |> delay(wait, queue: Queue.mainQueue())
++        let later: Signal<Date, NoError> = folderFocusWait(wait)
 +        |> then(deferred { () -> Signal<Date, NoError> in
 +            return folderFocusTicks(settings: settings)
 +        })
@@ -4434,8 +5008,9 @@ index 00000000..fe4c0306
 +}
 +
 +/// Emits the current Folder Focus time, then again right after each moment at which a folder's mode can change:
-+/// schedule edges, the end of an override, a safety tick at the device's midnight, and whenever the clock or the time
-+/// zone changes (the timer is then set again from the new time). Re-subscribe when the settings change.
++/// schedule edges, the end of an override, a safety tick at the device's midnight, when the app returns to the foreground,
++/// and whenever the clock or the time zone changes (the timer is then set again from the new time). Re-subscribe when the
++/// settings change.
 +public func folderFocusClock(settings: FolderFocusSettings) -> Signal<Date, NoError> {
 +    return (single(Void(), NoError.self) |> then(FolderFocusTime.jumps()))
 +    |> mapToSignal { _ -> Signal<Date, NoError> in
@@ -4517,10 +5092,10 @@ index 00000000..fe4c0306
 +}
 diff --git a/submodules/TelegramUIPreferences/Sources/FolderFocusShared.swift b/submodules/TelegramUIPreferences/Sources/FolderFocusShared.swift
 new file mode 100644
-index 00000000..9eff8b2b
+index 0000000..16adf45
 --- /dev/null
 +++ b/submodules/TelegramUIPreferences/Sources/FolderFocusShared.swift
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,204 @@
 +import Foundation
 +import SwiftSignalKit
 +import TelegramCore
@@ -4553,6 +5128,10 @@ index 00000000..9eff8b2b
 +                        }
 +                    }
 +                })
++                // The subscriber may have left before its turn came, and was removed again just now.
++                if self.subscribers.isEmpty {
++                    return
++                }
 +                if let value = self.current.with({ $0 }) {
 +                    subscriber.putNext(value)
 +                }
@@ -4607,34 +5186,110 @@ index 00000000..9eff8b2b
 +    |> distinctUntilChanged
 +}
 +
++/// Which of these chats are quiet now, with or without unread messages: for lists that are not the chat list itself (search).
++/// A chat muted by hand can be among them; it is shown as muted anyway. While no folder is quiet nothing is read.
++public func folderFocusQuietPeerIds(engine: TelegramEngine, peerIds: [EnginePeer.Id]) -> Signal<Set<EnginePeer.Id>, NoError> {
++    if peerIds.isEmpty {
++        return .single(Set())
++    }
++    return folderFocusQuietRule(engine: engine)
++    |> mapToSignal { rule -> Signal<Set<EnginePeer.Id>, NoError> in
++        guard let rule else {
++            return .single(Set())
++        }
++        return engine.data.subscribe(
++            EngineDataMap(peerIds.map(TelegramEngine.EngineData.Item.Peer.Peer.init(id:))),
++            EngineDataMap(peerIds.map(TelegramEngine.EngineData.Item.Messages.ChatListGroup.init(id:)))
++        )
++        |> mapToSignal { peers, groups -> Signal<Set<EnginePeer.Id>, NoError> in
++            let peers = peers.values.compactMap { $0 }
++            // A secret chat is a contact's chat if the person on the other end is a contact.
++            let contactIds = peers.map(FolderFocusAdapter.contactId(peer:))
++            return engine.data.subscribe(
++                EngineDataMap(contactIds.map(TelegramEngine.EngineData.Item.Peer.IsContact.init(id:)))
++            )
++            |> map { isContact -> Set<EnginePeer.Id> in
++                var result = Set<EnginePeer.Id>()
++                for peer in peers {
++                    let context = FolderFocusPeerContext(
++                        peer: peer,
++                        isContact: isContact[FolderFocusAdapter.contactId(peer: peer)] ?? false,
++                        isArchived: (groups[peer.id] ?? nil) == .archive,
++                        manualMuted: false
++                    )
++                    if rule.isQuiet(context: context) {
++                        result.insert(peer.id)
++                    }
++                }
++                return result
++            }
++        }
++    }
++    |> distinctUntilChanged
++}
++
 +/// The unread counts without the chats that are quiet now, computed once per account for everybody who shows them.
 +///
 +/// While no folder is quiet this is the total the app always observed, and nothing else is read. While one is, each
-+/// change of the total is followed by one pass over the chat list's index (keys and cached read states), at most once
-+/// per `interval`; a change during a pass or a pause is handled right after it, so the last one is never lost. The
-+/// total and the chats are read together, so a message in a quiet chat never shows up in the total for a moment.
++/// change of the total, of the archive's total or of a counted chat's read state is followed by a pass over the chat
++/// list's index (every chat's peer and read state), at most once per `interval`; a change during a pass or a pause is handled
++/// right after it, so the last one is never lost. When a pass finds other chats than the one before, those are observed
++/// from then on, which takes one more pass. The total and the chats are read together, so a message in a quiet chat never
++/// shows up in the total for a moment.
 +public func folderFocusUnread(engine: TelegramEngine) -> Signal<FolderFocusUnreadState, NoError> {
 +    let interval = 0.2
 +    return FolderFocusShared.shared(account: engine.account).unread.get {
 +        return folderFocusQuietRule(engine: engine)
 +        |> mapToSignal { rule -> Signal<FolderFocusUnreadState, NoError> in
-+            let totals = engine.data.subscribe(TelegramEngine.EngineData.Item.Messages.TotalReadCounters())
 +            guard let rule else {
-+                return totals
++                return engine.data.subscribe(TelegramEngine.EngineData.Item.Messages.TotalReadCounters())
 +                |> map { counters -> FolderFocusUnreadState in
-+                    return FolderFocusUnreadState(total: counters._asCounters(), quietPeerIds: Set(), audibleChatCounts: nil)
++                    return FolderFocusUnreadState(total: counters._asCounters(), quietPeerIds: Set(), audibleMessageCounts: [:], audibleChatCounts: nil)
 +                }
 +            }
-+            return totals
++            let countedChatIds = ValuePromise<Set<EnginePeer.Id>>(Set(), ignoreRepeated: true)
++            return countedChatIds.get()
++            |> mapToSignal { chatIds -> Signal<Void, NoError> in
++                return engine.messages.countedUnreadChatsChanges(chatIds: chatIds)
++            }
 +            |> mapToThrottled { _ -> Signal<FolderFocusUnreadState, NoError> in
 +                return engine.messages.countedUnreadChats(includeArchive: rule.includesArchivedChats)
 +                |> map { total, chats -> FolderFocusUnreadState in
++                    countedChatIds.set(Set(chats.map { $0.peer.id }))
 +                    return rule.unread(total: total, chats: chats)
 +                }
 +                |> then(.complete() |> delay(interval, queue: Queue.concurrentDefaultQueue()))
 +            }
 +        }
 +        |> distinctUntilChanged
++    }
++}
++
++/// The unread total together with one chat's unread messages in it (0 if the total does not count the chat), for "every
++/// chat but this one" next to Back. Both always come from the same read; taken from two signals, a chat being read would
++/// be missing from one and still in the other for a moment. While no folder is quiet this is one subscription to the
++/// stored values, as the app always had it.
++public func folderFocusUnreadWithChat(engine: TelegramEngine, peerId: EnginePeer.Id) -> Signal<(total: EngineChatListTotalUnreadState, chatMessageCount: Int32), NoError> {
++    return folderFocusQuietRule(engine: engine)
++    |> map { $0 != nil }
++    |> distinctUntilChanged
++    |> mapToSignal { isAnyFolderQuiet -> Signal<(total: EngineChatListTotalUnreadState, chatMessageCount: Int32), NoError> in
++        if !isAnyFolderQuiet {
++            return engine.data.subscribe(
++                TelegramEngine.EngineData.Item.Messages.PeerUnreadCount(id: peerId),
++                TelegramEngine.EngineData.Item.Messages.TotalReadCounters(),
++                TelegramEngine.EngineData.Item.Peer.NotificationSettings(id: peerId)
++            )
++            |> map { unreadCount, counters, notificationSettings in
++                let isCounted = !notificationSettings._asNotificationSettings().isRemovedFromTotalUnreadCount(default: false)
++                return (counters._asCounters(), isCounted ? Int32(unreadCount) : 0)
++            }
++        }
++        return folderFocusUnread(engine: engine)
++        |> filter { $0.audibleChatCounts != nil }
++        |> map { unread in
++            return (unread.total, unread.audibleMessageCounts[peerId] ?? 0)
++        }
 +    }
 +}
 +
@@ -4646,7 +5301,7 @@ index 00000000..9eff8b2b
 +    return unread
 +}
 diff --git a/submodules/TelegramUIPreferences/Sources/PostboxKeys.swift b/submodules/TelegramUIPreferences/Sources/PostboxKeys.swift
-index fc967109..8eeb3896 100644
+index fc96710..8eeb389 100644
 --- a/submodules/TelegramUIPreferences/Sources/PostboxKeys.swift
 +++ b/submodules/TelegramUIPreferences/Sources/PostboxKeys.swift
 @@ -18,6 +18,7 @@ private enum ApplicationSpecificPreferencesKeyValues: Int32 {
@@ -4667,7 +5322,7 @@ index fc967109..8eeb3896 100644
      /// A bot's profile page's widget area (MessageWidgetStorage), per account and bot.
      public static func messageWidgetBotProfileStorage(botId: EnginePeer.Id) -> EngineDataBuffer {
 diff --git a/submodules/TelegramUIPreferences/Sources/RenderedTotalUnreadCount.swift b/submodules/TelegramUIPreferences/Sources/RenderedTotalUnreadCount.swift
-index 233adf2e..43d9b3df 100644
+index 233adf2..43d9b3d 100644
 --- a/submodules/TelegramUIPreferences/Sources/RenderedTotalUnreadCount.swift
 +++ b/submodules/TelegramUIPreferences/Sources/RenderedTotalUnreadCount.swift
 @@ -16,14 +16,13 @@ public func renderedTotalUnreadCount(inAppSettings: InAppNotificationSettings, t
